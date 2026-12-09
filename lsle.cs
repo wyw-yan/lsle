@@ -1461,6 +1461,27 @@ namespace lsle
         private int _orpheusReleaseGen;
         private OrpheusQuiet _orpheusLive;
         private double _collapsedWidth = CollapsedW;
+        private TextBlock _btGlyph;
+        private TextBlock _btLabel;
+        private Grid _brandSlot;
+        private TranslateTransform _brandShift;
+        private TranslateTransform _btShift;
+        private ScaleTransform _btScale;
+        private bool _btActive;
+        private bool _btRolling;
+        private bool _btLeaving;
+        private int _btGen;
+        private int _btShownGen;
+        private string _btToastName;
+        private DispatcherTimer _btTimer;
+        private Windows.Devices.Enumeration.DeviceWatcher _btWatcher;
+        private bool _btReady;
+        private readonly Dictionary<string, bool> _btConnected =
+            new Dictionary<string, bool>(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> _btNames =
+            new Dictionary<string, string>(StringComparer.Ordinal);
+        private readonly Dictionary<string, DateTime> _btToastAt =
+            new Dictionary<string, DateTime>(StringComparer.Ordinal);
 
         public IslandWindow(bool startExpanded, bool menuTest)
         {
@@ -1510,6 +1531,7 @@ namespace lsle
             _mediaTimer.Tick += delegate { PollNowPlaying(); };
             _mediaTimer.Start();
             PollNowPlaying();
+            StartBluetoothWatch();
 
             _collapseTimer = new DispatcherTimer(DispatcherPriority.Background);
             _collapseTimer.Interval = TimeSpan.FromMilliseconds(_collapseDelayMs);
@@ -2219,6 +2241,7 @@ namespace lsle
                 ShowPauseIcon(true);
                 UpdateTransport();
                 ApplyCollapsedWidth();
+                if (_btActive) PresentBluetoothToast();
                 return;
             }
 
@@ -2271,6 +2294,7 @@ namespace lsle
             UpdateTransport();
             ApplyCollapsedWidth();
             if (!_mediaHasCover) MaybeLookupCover(title);
+            if (_btActive) PresentBluetoothToast();
         }
 
         private void MaybeLookupCover(string title)
@@ -2445,6 +2469,14 @@ namespace lsle
 
         private double CollapsedTargetWidth()
         {
+            if (_btActive && _btLabel != null)
+            {
+                _btLabel.Measure(new Size(double.PositiveInfinity, CollapsedH));
+                double btNeed = 15 + 16 + 8 + _btLabel.DesiredSize.Width + 15;
+                if (btNeed < CollapsedW) return CollapsedW;
+                if (btNeed > 440) return 440;
+                return Math.Ceiling(btNeed);
+            }
             if (_brandText == null || string.IsNullOrEmpty(_mediaTitle)) return CollapsedW;
             _brandText.Measure(new Size(double.PositiveInfinity, CollapsedH));
             double extra = 0;
@@ -2731,7 +2763,7 @@ namespace lsle
             if (_transport != null) _transport.Visibility = state;
             if (_transportExpanded != null) _transportExpanded.Visibility = state;
             if (_countText != null)
-                _countText.Visibility = on ? Visibility.Collapsed : Visibility.Visible;
+                _countText.Visibility = on || _btRolling ? Visibility.Collapsed : Visibility.Visible;
             if (_caption != null)
                 _caption.Visibility = on ? Visibility.Collapsed : Visibility.Visible;
             if (_expanded) FitExpandedWidth();
@@ -3107,6 +3139,364 @@ namespace lsle
             Log.Write("media open");
         }
 
+        private void StartBluetoothWatch()
+        {
+            try
+            {
+                string selector =
+                    "System.Devices.Aep.ProtocolId:=\"{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}\""
+                    + " OR System.Devices.Aep.ProtocolId:=\"{bb7bb05e-5972-42b5-94fc-76eaa7084d49}\"";
+                string[] extra = new string[] { "System.Devices.Aep.IsConnected" };
+                _btWatcher = Windows.Devices.Enumeration.DeviceInformation.CreateWatcher(
+                    selector, extra, Windows.Devices.Enumeration.DeviceInformationKind.AssociationEndpoint);
+                _btWatcher.Added += OnBluetoothAdded;
+                _btWatcher.Updated += OnBluetoothUpdated;
+                _btWatcher.Removed += OnBluetoothRemoved;
+                _btWatcher.EnumerationCompleted += OnBluetoothEnumerated;
+                _btWatcher.Stopped += OnBluetoothStopped;
+                _btWatcher.Start();
+                Log.Write("bluetooth watch " + _btWatcher.Status);
+            }
+            catch (Exception ex)
+            {
+                Log.Write("bluetooth watch: " + ex.Message);
+            }
+        }
+
+        private void OnBluetoothAdded(Windows.Devices.Enumeration.DeviceWatcher sender,
+            Windows.Devices.Enumeration.DeviceInformation info)
+        {
+            if (info == null) return;
+            bool connected;
+            try { connected = ReadBluetoothConnected(info.Properties); }
+            catch (Exception ex)
+            {
+                Log.Write("bluetooth added: " + ex.Message);
+                return;
+            }
+            string id = info.Id;
+            string name = CleanBluetoothName(info.Name);
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                _btConnected[id] = connected;
+                if (!string.IsNullOrEmpty(name)) _btNames[id] = name;
+                if (_btReady && connected) ShowBluetoothToast(id, name);
+            }));
+        }
+
+        private void OnBluetoothUpdated(Windows.Devices.Enumeration.DeviceWatcher sender,
+            Windows.Devices.Enumeration.DeviceInformationUpdate update)
+        {
+            if (update == null) return;
+            bool hasConnected = false;
+            bool connected = false;
+            object value;
+            if (update.Properties != null &&
+                update.Properties.TryGetValue("System.Devices.Aep.IsConnected", out value) &&
+                value is bool)
+            {
+                hasConnected = true;
+                connected = (bool)value;
+            }
+            if (!hasConnected) return;
+            string id = update.Id;
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                bool was;
+                _btConnected.TryGetValue(id, out was);
+                _btConnected[id] = connected;
+                if (_btReady && connected && !was)
+                {
+                    string name;
+                    _btNames.TryGetValue(id, out name);
+                    ShowBluetoothToast(id, name);
+                }
+            }));
+        }
+
+        private void OnBluetoothRemoved(Windows.Devices.Enumeration.DeviceWatcher sender,
+            Windows.Devices.Enumeration.DeviceInformationUpdate update)
+        {
+            if (update == null) return;
+            string id = update.Id;
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                _btConnected.Remove(id);
+                _btNames.Remove(id);
+            }));
+        }
+
+        private void OnBluetoothEnumerated(Windows.Devices.Enumeration.DeviceWatcher sender, object args)
+        {
+            Log.Write("bluetooth enumerated");
+            Dispatcher.BeginInvoke(new Action(delegate { _btReady = true; }));
+        }
+
+        private void OnBluetoothStopped(Windows.Devices.Enumeration.DeviceWatcher sender, object args)
+        {
+            Log.Write("bluetooth stopped");
+        }
+
+        private static bool ReadBluetoothConnected(IReadOnlyDictionary<string, object> props)
+        {
+            object value;
+            if (props != null &&
+                props.TryGetValue("System.Devices.Aep.IsConnected", out value) &&
+                value is bool)
+                return (bool)value;
+            return false;
+        }
+
+        private static string CleanBluetoothName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return null;
+            name = name.Trim();
+            if (name.Length == 0) return null;
+            if (name.IndexOf("适配器", StringComparison.OrdinalIgnoreCase) >= 0) return null;
+            if (name.IndexOf("Adapter", StringComparison.OrdinalIgnoreCase) >= 0) return null;
+            if (name.IndexOf("枚举", StringComparison.OrdinalIgnoreCase) >= 0) return null;
+            if (name.IndexOf("Enumerator", StringComparison.OrdinalIgnoreCase) >= 0) return null;
+            if (string.Equals(name, "Bluetooth", StringComparison.OrdinalIgnoreCase)) return null;
+            return name;
+        }
+
+        private void ShowBluetoothToast(string id, string name)
+        {
+            if (string.IsNullOrEmpty(name))
+            {
+                _btNames.TryGetValue(id, out name);
+            }
+            name = CleanBluetoothName(name);
+            if (string.IsNullOrEmpty(name)) return;
+            DateTime last;
+            if (_btToastAt.TryGetValue(id, out last) && (DateTime.UtcNow - last).TotalSeconds < 8)
+                return;
+            _btToastAt[id] = DateTime.UtcNow;
+            _btToastName = name;
+            _btActive = true;
+            _btRolling = true;
+            _btLeaving = false;
+            int gen = ++_btGen;
+            PresentBluetoothToast();
+            if (_btTimer == null)
+            {
+                _btTimer = new DispatcherTimer();
+                _btTimer.Interval = TimeSpan.FromMilliseconds(2400);
+            }
+            _btTimer.Stop();
+            _btTimer.Tick -= OnBluetoothToastTick;
+            _btTimer.Tick += OnBluetoothToastTick;
+            _btTimer.Tag = gen;
+            _btTimer.Start();
+            Log.Write("bluetooth connected: " + name);
+        }
+
+        private void OnBluetoothToastTick(object sender, EventArgs e)
+        {
+            DispatcherTimer timer = sender as DispatcherTimer;
+            if (timer != null) timer.Stop();
+            int gen = timer != null && timer.Tag is int ? (int)timer.Tag : 0;
+            if (gen != _btGen) return;
+            EndBluetoothToast();
+        }
+
+        private void PresentBluetoothToast()
+        {
+            if (_brandText == null || _btGlyph == null || _btLabel == null) return;
+            string name = string.IsNullOrEmpty(_btToastName) ? "蓝牙设备" : _btToastName;
+            _brandMark.Visibility = Visibility.Collapsed;
+            _coverHost.Visibility = Visibility.Collapsed;
+            _btGlyph.Visibility = Visibility.Visible;
+            _btLabel.Text = name;
+            _btLabel.ToolTip = "已连接 " + name;
+            if (_countText != null) _countText.Visibility = Visibility.Collapsed;
+            if (_expanded && _caption != null) _caption.Text = "蓝牙已连接";
+            ApplyCollapsedWidth();
+            if (_btShownGen == _btGen) return;
+            _btShownGen = _btGen;
+            _btScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            _btScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            DoubleAnimation pop = new DoubleAnimation(0.2, 1,
+                new Duration(TimeSpan.FromMilliseconds(420)));
+            pop.EasingFunction = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.55 };
+            _btScale.BeginAnimation(ScaleTransform.ScaleXProperty, pop);
+            _btScale.BeginAnimation(ScaleTransform.ScaleYProperty, pop);
+            _btGlyph.BeginAnimation(UIElement.OpacityProperty, null);
+            DoubleAnimation fade = new DoubleAnimation(0.2, 1,
+                new Duration(TimeSpan.FromMilliseconds(420)));
+            fade.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
+            _btGlyph.BeginAnimation(UIElement.OpacityProperty, fade);
+            RollBluetoothText(true, _btGen);
+        }
+
+        private void EndBluetoothToast()
+        {
+            if (!_btRolling || _btLeaving) return;
+            _btLeaving = true;
+            int gen = _btGen;
+            if (_btGlyph != null)
+            {
+                _btGlyph.BeginAnimation(UIElement.OpacityProperty, null);
+                DoubleAnimation fade = new DoubleAnimation(_btGlyph.Opacity, 0,
+                    new Duration(TimeSpan.FromMilliseconds(500)));
+                fade.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseInOut };
+                _btGlyph.BeginAnimation(UIElement.OpacityProperty, fade);
+            }
+            if (_btScale != null)
+            {
+                _btScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                _btScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                DoubleAnimation shrink = new DoubleAnimation(1, 0.72,
+                    new Duration(TimeSpan.FromMilliseconds(500)));
+                shrink.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseInOut };
+                _btScale.BeginAnimation(ScaleTransform.ScaleXProperty, shrink);
+                _btScale.BeginAnimation(ScaleTransform.ScaleYProperty, shrink);
+            }
+            RollBluetoothText(false, gen);
+        }
+
+        private void RollBluetoothText(bool inward, int gen)
+        {
+            if (_brandText == null || _btLabel == null || _brandShift == null || _btShift == null)
+            {
+                if (!inward) FinishBluetoothToast(gen);
+                return;
+            }
+            double travel = CollapsedH;
+            if (_brandSlot != null && _brandSlot.ActualHeight > 8)
+                travel = _brandSlot.ActualHeight;
+
+            _brandShift.BeginAnimation(TranslateTransform.YProperty, null);
+            _btShift.BeginAnimation(TranslateTransform.YProperty, null);
+            _brandText.BeginAnimation(UIElement.OpacityProperty, null);
+            _btLabel.BeginAnimation(UIElement.OpacityProperty, null);
+
+            Duration dur = new Duration(TimeSpan.FromMilliseconds(500));
+            CubicEase ease = new CubicEase();
+            ease.EasingMode = EasingMode.EaseInOut;
+            ease.Freeze();
+
+            _brandText.Visibility = Visibility.Visible;
+            _btLabel.Visibility = Visibility.Visible;
+
+            double brandFrom = inward ? 0 : travel;
+            double brandTo = inward ? travel : 0;
+            double btFrom = inward ? -travel : 0;
+            double btTo = inward ? 0 : -travel;
+            double brandOpFrom = inward ? 1 : 0;
+            double brandOpTo = inward ? 0 : 1;
+            double btOpFrom = inward ? 0 : 1;
+            double btOpTo = inward ? 1 : 0;
+
+            _brandShift.Y = brandFrom;
+            _btShift.Y = btFrom;
+            _brandText.Opacity = brandOpFrom;
+            _btLabel.Opacity = btOpFrom;
+
+            DoubleAnimation brandY = new DoubleAnimation(brandFrom, brandTo, dur);
+            brandY.EasingFunction = ease;
+            DoubleAnimation brandOp = new DoubleAnimation(brandOpFrom, brandOpTo, dur);
+            brandOp.EasingFunction = ease;
+            DoubleAnimation btY = new DoubleAnimation(btFrom, btTo, dur);
+            btY.EasingFunction = ease;
+            DoubleAnimation btOp = new DoubleAnimation(btOpFrom, btOpTo, dur);
+            btOp.EasingFunction = ease;
+            if (!inward)
+            {
+                btOp.Completed += delegate(object sender, EventArgs e)
+                {
+                    Clock clock = sender as Clock;
+                    if (clock != null && clock.CurrentState != ClockState.Filling) return;
+                    FinishBluetoothToast(gen);
+                };
+            }
+
+            _brandShift.BeginAnimation(TranslateTransform.YProperty, brandY);
+            _brandText.BeginAnimation(UIElement.OpacityProperty, brandOp);
+            _btShift.BeginAnimation(TranslateTransform.YProperty, btY);
+            _btLabel.BeginAnimation(UIElement.OpacityProperty, btOp);
+        }
+
+        private void FinishBluetoothToast(int gen)
+        {
+            if (gen != _btGen) return;
+            _btActive = false;
+            _btRolling = false;
+            _btLeaving = false;
+            if (_btGlyph != null)
+            {
+                _btGlyph.BeginAnimation(UIElement.OpacityProperty, null);
+                _btGlyph.Opacity = 1;
+                _btGlyph.Visibility = Visibility.Collapsed;
+            }
+            if (_btScale != null)
+            {
+                _btScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                _btScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                _btScale.ScaleX = 1;
+                _btScale.ScaleY = 1;
+            }
+            if (_btShift != null)
+            {
+                _btShift.BeginAnimation(TranslateTransform.YProperty, null);
+                _btShift.Y = 0;
+            }
+            if (_btLabel != null)
+            {
+                _btLabel.BeginAnimation(UIElement.OpacityProperty, null);
+                _btLabel.Opacity = 0;
+                _btLabel.Visibility = Visibility.Collapsed;
+            }
+            if (_brandShift != null)
+            {
+                _brandShift.BeginAnimation(TranslateTransform.YProperty, null);
+                _brandShift.Y = 0;
+            }
+            if (_brandText != null)
+            {
+                _brandText.BeginAnimation(UIElement.OpacityProperty, null);
+                _brandText.Opacity = 1;
+            }
+            if (_expanded && _caption != null && _caption.Text == "蓝牙已连接")
+                _caption.Text = "点击切换";
+            if (!string.IsNullOrEmpty(_mediaTitle))
+            {
+                if (_brandText != null)
+                {
+                    _brandText.Text = _mediaTitle;
+                    _brandText.ToolTip = _mediaTitle;
+                }
+                if (_mediaHasCover)
+                {
+                    _coverHost.Visibility = Visibility.Visible;
+                    _brandMark.Visibility = Visibility.Collapsed;
+                }
+                else
+                {
+                    _coverHost.Visibility = Visibility.Collapsed;
+                    _brandMark.Visibility = Visibility.Visible;
+                }
+            }
+            else if (_brandText != null)
+            {
+                _brandText.Text = "lsle岛";
+                _brandText.ToolTip = null;
+                if (_coverHost != null) _coverHost.Visibility = Visibility.Collapsed;
+                if (_brandMark != null) _brandMark.Visibility = Visibility.Visible;
+            }
+            if (_countText != null)
+            {
+                bool mediaOn = _transport != null && _transport.Visibility == Visibility.Visible;
+                _countText.Visibility = mediaOn ? Visibility.Collapsed : Visibility.Visible;
+                if (!mediaOn)
+                {
+                    int count = _apps == null ? 0 : _apps.Count;
+                    _countText.Text = count == 0 ? "就绪" : count + " 个应用";
+                }
+            }
+            ApplyCollapsedWidth();
+        }
+
         private Grid BuildCollapsed()
         {
             Grid g = new Grid();
@@ -3150,6 +3540,21 @@ namespace lsle
             Grid.SetColumn(mark, 0);
             g.Children.Add(mark);
 
+            TextBlock bt = new TextBlock();
+            bt.Text = "\uE702";
+            bt.FontFamily = new FontFamily("Segoe MDL2 Assets");
+            bt.FontSize = 15;
+            bt.Foreground = new SolidColorBrush(Color.FromRgb(0x64, 0xD2, 0xFF));
+            bt.HorizontalAlignment = HorizontalAlignment.Center;
+            bt.VerticalAlignment = VerticalAlignment.Center;
+            bt.Visibility = Visibility.Collapsed;
+            bt.RenderTransformOrigin = new Point(0.5, 0.5);
+            _btScale = new ScaleTransform(1, 1);
+            bt.RenderTransform = _btScale;
+            _btGlyph = bt;
+            Grid.SetColumn(bt, 0);
+            g.Children.Add(bt);
+
             _coverHost = new Border();
             _coverHost.Width = 22;
             _coverHost.Height = 22;
@@ -3166,19 +3571,43 @@ namespace lsle
             Grid.SetColumn(_coverHost, 0);
             g.Children.Add(_coverHost);
 
+            Grid slot = new Grid();
+            slot.Margin = new Thickness(8, 0, 0, 0);
+            slot.VerticalAlignment = VerticalAlignment.Stretch;
+            slot.ClipToBounds = true;
+            _brandSlot = slot;
+
             TextBlock brand = new TextBlock();
             brand.Text = "lsle岛";
             brand.FontSize = 12.5;
             brand.FontWeight = FontWeights.SemiBold;
             brand.Foreground = new SolidColorBrush(Color.FromRgb(0xF2, 0xF2, 0xF7));
             brand.VerticalAlignment = VerticalAlignment.Center;
-            brand.Margin = new Thickness(8, 0, 0, 0);
             brand.TextTrimming = TextTrimming.CharacterEllipsis;
             brand.TextWrapping = TextWrapping.NoWrap;
             brand.MaxWidth = 260;
+            _brandShift = new TranslateTransform(0, 0);
+            brand.RenderTransform = _brandShift;
             _brandText = brand;
-            Grid.SetColumn(brand, 1);
-            g.Children.Add(brand);
+            slot.Children.Add(brand);
+
+            TextBlock toast = new TextBlock();
+            toast.FontSize = 12.5;
+            toast.FontWeight = FontWeights.SemiBold;
+            toast.Foreground = new SolidColorBrush(Color.FromRgb(0xF2, 0xF2, 0xF7));
+            toast.VerticalAlignment = VerticalAlignment.Center;
+            toast.TextTrimming = TextTrimming.CharacterEllipsis;
+            toast.TextWrapping = TextWrapping.NoWrap;
+            toast.MaxWidth = 260;
+            toast.Opacity = 0;
+            toast.Visibility = Visibility.Collapsed;
+            _btShift = new TranslateTransform(0, 0);
+            toast.RenderTransform = _btShift;
+            _btLabel = toast;
+            slot.Children.Add(toast);
+
+            Grid.SetColumn(slot, 1);
+            g.Children.Add(slot);
 
             _countText = new TextBlock();
             _countText.Text = "就绪";
@@ -3700,7 +4129,8 @@ namespace lsle
                 List<AppItem> apps = WindowScanner.Scan(ownPid, _order);
                 _apps = apps;
 
-                _countText.Text = apps.Count == 0 ? "就绪" : apps.Count + " 个应用";
+                if (!_btActive)
+                    _countText.Text = apps.Count == 0 ? "就绪" : apps.Count + " 个应用";
                 _headerCount.Text = "· " + apps.Count + " 个应用";
 
                 StringBuilder sig = new StringBuilder();

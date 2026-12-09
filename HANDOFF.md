@@ -4,7 +4,8 @@
 
 一个独立的 Windows WPF 桌面悬浮程序，不是 DSH / Cordis 插件：
 
-- 屏幕顶部中央的黑色胶囊，鼠标悬浮展开，显示当前可见的桌面应用。
+- 屏幕顶部中央的黑色胶囊，鼠标悬浮展开，显示任务栏里的应用；托盘里的微信、QQ 等消息应用也会出现，点击效果与点托盘图标相同。
+- 蓝牙耳机、鼠标等设备连上时，收起态滚入设备名，期间藏起右侧应用数量。用法见 README 和项目文档。
 - 点击应用图标切到前台；多窗口应用悬停后在岛下方显示各窗口预览，点击预览切到该窗口（右键菜单仍可选择）；展开态右上角 `×` 退出。
 - 启动后就显示在屏幕顶部。登录自启也直接显示。
 - 没有注册表项、服务、DSH profile 或插件依赖。登录时由启动文件夹里的快捷方式拉起。
@@ -94,7 +95,8 @@ collapse-ms=150         # 收起时长
 | `Program.Main` | 参数解析、单实例 Mutex、WPF Application 启动 |
 | `Log` | 写 exe 同目录 `lsle.log`（>512KB 自动重建） |
 | `NativeMethods` | user32/dwmapi/shell32/gdi32 P/Invoke；窗口枚举、前台切换、图标、鼠标注入辅助 |
-| `WindowScanner` | `EnumWindows` 枚举可见窗口，过滤工具窗/隐藏窗/系统窗，按 exe 或标题分组为 `AppItem` |
+| `WindowScanner` | `EnumWindows` 枚举可见窗口，过滤工具窗/隐藏窗/系统窗，按 exe 或标题分组为 `AppItem`；另按进程名补托盘中的消息应用 |
+| `StartBluetoothWatch` | 监视经典蓝牙和低功耗蓝牙的连接变化；连上后滚入设备名，结束时反向滚回 |
 | `IconLoader` | exe 图标（IShellItemImageFactory）、窗口/类图标兜底、字母图标兜底；带缓存 |
 | `IslandWindow` | 主窗口 |
 | `IslandWindow.BuildUi` | 窗口、岛 Border、`host`、右侧边缘 `×` 覆盖层 |
