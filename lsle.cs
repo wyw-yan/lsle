@@ -163,6 +163,12 @@ namespace lsle
         public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
         [DllImport("user32.dll")]
+        public static extern bool GetWindowPlacement(IntPtr hWnd, ref WINDOWPLACEMENT lpwndpl);
+
+        [DllImport("user32.dll")]
+        public static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);
+
+        [DllImport("user32.dll")]
         public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
 
         [DllImport("kernel32.dll")]
@@ -186,6 +192,30 @@ namespace lsle
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, IntPtr wParam,
             IntPtr lParam, uint flags, uint timeout, out IntPtr result);
+
+        [DllImport("user32.dll")]
+        public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr childAfter, string className, string windowName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr VirtualAllocEx(IntPtr hProcess, IntPtr lpAddress, UIntPtr dwSize, uint flAllocationType, uint flProtect);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool VirtualFreeEx(IntPtr hProcess, IntPtr lpAddress, UIntPtr dwSize, uint dwFreeType);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool ReadProcessMemory(IntPtr hProcess, IntPtr lpBaseAddress, byte[] lpBuffer, int size, out int read);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool CloseHandle(IntPtr hObject);
 
         [DllImport("dwmapi.dll")]
         public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
@@ -240,6 +270,17 @@ namespace lsle
         }
 
         [StructLayout(LayoutKind.Sequential)]
+        public struct WINDOWPLACEMENT
+        {
+            public int length;
+            public int flags;
+            public int showCmd;
+            public POINT ptMinPosition;
+            public POINT ptMaxPosition;
+            public RECT rcNormalPosition;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
         public struct SIZE
         {
             public int cx;
@@ -283,6 +324,20 @@ namespace lsle
         public const int SW_MINIMIZE = 6;
         public const int SW_RESTORE = 9;
         public const int SW_SHOW = 5;
+        public const uint WM_SYSCOMMAND = 0x0112;
+        public const int SC_RESTORE = 0xF120;
+        public const int WM_LBUTTONDOWN = 0x0201;
+        public const int WM_LBUTTONUP = 0x0202;
+        public const int WM_LBUTTONDBLCLK = 0x0203;
+        public const uint TB_BUTTONCOUNT = 0x0418;
+        public const uint TB_GETBUTTON = 0x0417;
+        public const uint PROCESS_VM_OPERATION = 0x0008;
+        public const uint PROCESS_VM_READ = 0x0010;
+        public const uint PROCESS_VM_WRITE = 0x0020;
+        public const uint PROCESS_QUERY_INFORMATION = 0x0400;
+        public const uint MEM_COMMIT = 0x1000;
+        public const uint MEM_RELEASE = 0x8000;
+        public const uint PAGE_READWRITE = 0x04;
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode, EntryPoint = "ShellExecuteW")]
         public static extern IntPtr ShellExecute(IntPtr hwnd, string operation, string file,
@@ -421,6 +476,9 @@ namespace lsle
                 return true;
             }, IntPtr.Zero);
 
+            try { CollectBackground(ownPid, order, found); }
+            catch (Exception ex) { Log.Write("scan background: " + ex.Message); }
+
             List<AppItem> list = new List<AppItem>(found.Values);
             list.Sort(delegate(AppItem a, AppItem b) { return a.Order.CompareTo(b.Order); });
             return list;
@@ -528,6 +586,236 @@ namespace lsle
             w.Hwnd = hwnd;
             w.Title = title;
             app.Windows.Add(w);
+        }
+
+        private sealed class BgPick
+        {
+            public string Key;
+            public string ExePath;
+            public string Name;
+            public string Title;
+            public IntPtr Hwnd;
+            public int Area;
+        }
+
+        private sealed class MessengerProc
+        {
+            public string ExePath;
+            public string Name;
+            public IntPtr Hwnd;
+        }
+
+        private static readonly Dictionary<string, string> MessengerProcesses =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "Weixin", "微信" },
+                { "WeChat", "微信" },
+                { "WXWork", "企业微信" },
+                { "QQ", "QQ" },
+                { "QQEX", "QQ" },
+                { "TIM", "TIM" },
+                { "DingTalk", "钉钉" },
+                { "Feishu", "飞书" },
+                { "Lark", "飞书" },
+                { "Telegram", "Telegram" },
+                { "Discord", "Discord" },
+                { "Slack", "Slack" },
+                { "WhatsApp", "WhatsApp" },
+                { "Skype", "Skype" },
+                { "Teams", "Teams" },
+                { "ms-teams", "Teams" },
+                { "Line", "Line" }
+            };
+
+        public static bool IsMessengerName(string procName)
+        {
+            return !string.IsNullOrEmpty(procName) && MessengerProcesses.ContainsKey(procName);
+        }
+
+        private static Dictionary<uint, MessengerProc> FindMessengers(int ownPid)
+        {
+            Dictionary<uint, MessengerProc> map = new Dictionary<uint, MessengerProc>();
+            Process[] list;
+            try { list = Process.GetProcesses(); }
+            catch { return map; }
+            for (int i = 0; i < list.Length; i++)
+            {
+                Process process = list[i];
+                try
+                {
+                    if (process.Id == ownPid) continue;
+                    string procName = process.ProcessName;
+                    string display;
+                    if (string.IsNullOrEmpty(procName) ||
+                        !MessengerProcesses.TryGetValue(procName, out display)) continue;
+                    MessengerProc info = new MessengerProc();
+                    info.Name = display;
+                    try
+                    {
+                        ProcessModule mod = process.MainModule;
+                        if (mod != null) info.ExePath = mod.FileName;
+                    }
+                    catch { }
+                    try { info.Hwnd = process.MainWindowHandle; }
+                    catch { }
+                    map[(uint)process.Id] = info;
+                }
+                catch { }
+                finally
+                {
+                    try { process.Dispose(); } catch { }
+                }
+            }
+            return map;
+        }
+
+        private static void CollectBackground(int ownPid, OrderState order,
+            Dictionary<string, AppItem> found)
+        {
+            Dictionary<uint, MessengerProc> messengers = FindMessengers(ownPid);
+            if (messengers.Count == 0) return;
+
+            Dictionary<string, BgPick> best =
+                new Dictionary<string, BgPick>(StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<uint, MessengerProc> pair in messengers)
+            {
+                MessengerProc info = pair.Value;
+                if (found.ContainsKey(MessengerKey(info))) continue;
+                if (info.Hwnd == IntPtr.Zero) continue;
+                try { ConsiderBackground(info.Hwnd, messengers, found, best); }
+                catch (Exception ex) { Log.Write("scan background window: " + ex.Message); }
+            }
+            Dictionary<uint, MessengerProc> pending = new Dictionary<uint, MessengerProc>();
+            foreach (KeyValuePair<uint, MessengerProc> pair in messengers)
+            {
+                string key = MessengerKey(pair.Value);
+                if (found.ContainsKey(key) || best.ContainsKey(key)) continue;
+                pending[pair.Key] = pair.Value;
+            }
+            if (pending.Count > 0)
+            {
+                NativeMethods.EnumWindows(delegate(IntPtr hwnd, IntPtr lparam)
+                {
+                    try { ConsiderBackground(hwnd, pending, found, best); }
+                    catch (Exception ex) { Log.Write("scan background window: " + ex.Message); }
+                    return true;
+                }, IntPtr.Zero);
+            }
+
+            foreach (KeyValuePair<string, BgPick> pair in best)
+            {
+                if (found.ContainsKey(pair.Key)) continue;
+                BgPick pick = pair.Value;
+                AppItem app = new AppItem();
+                app.Key = pick.Key;
+                app.ExePath = pick.ExePath;
+                app.Name = pick.Name;
+                app.Order = order.Get(pick.Key);
+                app.IconHwnd = pick.Hwnd;
+                WindowRef w = new WindowRef();
+                w.Hwnd = pick.Hwnd;
+                w.Title = pick.Title;
+                app.Windows.Add(w);
+                found[pick.Key] = app;
+            }
+        }
+
+        private static void ConsiderBackground(IntPtr hwnd,
+            Dictionary<uint, MessengerProc> messengers, Dictionary<string, AppItem> found,
+            Dictionary<string, BgPick> best)
+        {
+            uint pid;
+            NativeMethods.GetWindowThreadProcessId(hwnd, out pid);
+            MessengerProc info;
+            if (!messengers.TryGetValue(pid, out info)) return;
+
+            string key = MessengerKey(info);
+            if (found.ContainsKey(key)) return;
+
+            StringBuilder cls = new StringBuilder(256);
+            NativeMethods.GetClassName(hwnd, cls, cls.Capacity);
+            string className = cls.ToString();
+            int len = NativeMethods.GetWindowTextLength(hwnd);
+            if (len <= 0) return;
+            StringBuilder sb = new StringBuilder(len + 1);
+            NativeMethods.GetWindowText(hwnd, sb, sb.Capacity);
+            string title = (sb.ToString() ?? "").Trim();
+            if (title.Length == 0) return;
+            if (IsHelperWindow(className, title)) return;
+
+            IntPtr owner = NativeMethods.GetWindow(hwnd, NativeMethods.GW_OWNER);
+            if (owner != IntPtr.Zero) return;
+
+            int cloaked;
+            if (NativeMethods.DwmGetWindowAttribute(hwnd, (int)NativeMethods.DWMWA_CLOAKED,
+                    out cloaked, sizeof(int)) == 0 && cloaked != 0) return;
+
+            int width;
+            int height;
+            if (!TryNormalSize(hwnd, out width, out height)) return;
+            if (width < 400 || height < 300) return;
+
+            string name = info.Name;
+
+            BgPick pick = new BgPick();
+            pick.Key = key;
+            pick.ExePath = info.ExePath;
+            pick.Name = name;
+            pick.Title = title;
+            pick.Hwnd = hwnd;
+            pick.Area = width * height;
+
+            BgPick prev;
+            if (!best.TryGetValue(key, out prev) || pick.Area > prev.Area)
+                best[key] = pick;
+        }
+
+        private static string MessengerKey(MessengerProc info)
+        {
+            if (!string.IsNullOrEmpty(info.ExePath))
+                return "exe:" + info.ExePath.ToLowerInvariant();
+            return "name:" + info.Name.ToLowerInvariant();
+        }
+
+        private static bool IsHelperWindow(string className, string title)
+        {
+            if (SkipClasses.Contains(className) || SkipTitles.Contains(title)) return true;
+            if (string.Equals(title, className, StringComparison.OrdinalIgnoreCase)) return true;
+            string[] classParts = new string[]
+            {
+                "IME", "MSCTF", "Shadow", "Tooltip", "tooltips", "GDI+",
+                "MessageWindow", "SystemMessage", "PowerMessage", "Thread Task",
+                "Device Monitor", "TrayIcon", "WebViewInitial", "OpenAPI",
+                "TitleBar", "SearchResult", "Dummy"
+            };
+            for (int i = 0; i < classParts.Length; i++)
+            {
+                if (className.IndexOf(classParts[i], StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+            }
+            string[] titleParts = new string[]
+            {
+                "Hidden", "Task Host", "Monitor", "Toolkit", "IPC", "Channel",
+                "Notification", "PowerManager"
+            };
+            for (int i = 0; i < titleParts.Length; i++)
+            {
+                if (title.IndexOf(titleParts[i], StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool TryNormalSize(IntPtr hwnd, out int width, out int height)
+        {
+            width = 0;
+            height = 0;
+            NativeMethods.WINDOWPLACEMENT place = new NativeMethods.WINDOWPLACEMENT();
+            place.length = Marshal.SizeOf(typeof(NativeMethods.WINDOWPLACEMENT));
+            if (!NativeMethods.GetWindowPlacement(hwnd, ref place)) return false;
+            width = place.rcNormalPosition.Right - place.rcNormalPosition.Left;
+            height = place.rcNormalPosition.Bottom - place.rcNormalPosition.Top;
+            return width > 0 && height > 0;
         }
 
         private static string DeriveName(string title, string className)
@@ -3657,14 +3945,163 @@ namespace lsle
             ForceForeground(target);
         }
 
+        private static bool InTray(IntPtr hwnd)
+        {
+            uint pid;
+            NativeMethods.GetWindowThreadProcessId(hwnd, out pid);
+            if (pid == 0) return false;
+            string name = null;
+            try
+            {
+                using (Process process = Process.GetProcessById((int)pid))
+                    name = process.ProcessName;
+            }
+            catch { return false; }
+            if (!WindowScanner.IsMessengerName(name)) return false;
+            if (!NativeMethods.IsWindowVisible(hwnd) || NativeMethods.IsIconic(hwnd)) return true;
+            NativeMethods.RECT rect;
+            if (NativeMethods.GetWindowRect(hwnd, out rect) && rect.Left <= -20000) return true;
+            return false;
+        }
+
+        private static bool ActivateTrayIcon(IntPtr hwnd)
+        {
+            uint pid;
+            NativeMethods.GetWindowThreadProcessId(hwnd, out pid);
+            if (pid == 0) return false;
+            IntPtr tray = NativeMethods.FindWindow("Shell_TrayWnd", null);
+            IntPtr notify = NativeMethods.FindWindowEx(tray, IntPtr.Zero, "TrayNotifyWnd", null);
+            IntPtr pager = NativeMethods.FindWindowEx(notify, IntPtr.Zero, "SysPager", null);
+            IntPtr overflow = NativeMethods.FindWindow("NotifyIconOverflowWindow", null);
+            IntPtr[] bars = new IntPtr[]
+            {
+                NativeMethods.FindWindowEx(pager, IntPtr.Zero, "ToolbarWindow32", null),
+                NativeMethods.FindWindowEx(notify, IntPtr.Zero, "ToolbarWindow32", null),
+                NativeMethods.FindWindowEx(overflow, IntPtr.Zero, "ToolbarWindow32", null)
+            };
+            for (int i = 0; i < bars.Length; i++)
+            {
+                if (bars[i] != IntPtr.Zero && ClickTrayBar(bars[i], pid, hwnd)) return true;
+            }
+            return false;
+        }
+
+        private static bool ClickTrayBar(IntPtr bar, uint pid, IntPtr appHwnd)
+        {
+            uint explorerPid;
+            NativeMethods.GetWindowThreadProcessId(bar, out explorerPid);
+            if (explorerPid == 0) return false;
+            uint access = NativeMethods.PROCESS_VM_OPERATION | NativeMethods.PROCESS_VM_READ |
+                NativeMethods.PROCESS_VM_WRITE | NativeMethods.PROCESS_QUERY_INFORMATION;
+            IntPtr process = NativeMethods.OpenProcess(access, false, explorerPid);
+            if (process == IntPtr.Zero) return false;
+            IntPtr remote = IntPtr.Zero;
+            try
+            {
+                remote = NativeMethods.VirtualAllocEx(process, IntPtr.Zero, new UIntPtr(64),
+                    NativeMethods.MEM_COMMIT, NativeMethods.PAGE_READWRITE);
+                if (remote == IntPtr.Zero) return false;
+                IntPtr countResult;
+                IntPtr countReturn = NativeMethods.SendMessageTimeout(bar, NativeMethods.TB_BUTTONCOUNT,
+                    IntPtr.Zero, IntPtr.Zero, NativeMethods.SMTO_ABORTIFHUNG, 200, out countResult);
+                int count = countResult.ToInt32();
+                if (count <= 0) count = countReturn.ToInt32();
+                if (count <= 0 || count > 64) return false;
+                byte[] button = new byte[32];
+                byte[] data = new byte[16];
+                for (int i = 0; i < count; i++)
+                {
+                    IntPtr ignored;
+                    NativeMethods.SendMessageTimeout(bar, NativeMethods.TB_GETBUTTON,
+                        new IntPtr(i), remote, NativeMethods.SMTO_ABORTIFHUNG, 200, out ignored);
+                    int read;
+                    if (!NativeMethods.ReadProcessMemory(process, remote, button, button.Length, out read) || read < 24)
+                        continue;
+                    long dwData = BitConverter.ToInt64(button, 16);
+                    if (dwData == 0) continue;
+                    if (!NativeMethods.ReadProcessMemory(process, new IntPtr(dwData), data, data.Length, out read) || read < 16)
+                        continue;
+                    IntPtr iconHwnd = new IntPtr(BitConverter.ToInt64(data, 0));
+                    uint uid = BitConverter.ToUInt32(data, 8);
+                    uint callback = BitConverter.ToUInt32(data, 12);
+                    if (iconHwnd == IntPtr.Zero || callback == 0) continue;
+                    uint iconPid;
+                    NativeMethods.GetWindowThreadProcessId(iconHwnd, out iconPid);
+                    if (iconPid != pid && !SameProcessName(iconPid, pid)) continue;
+                    IntPtr w = new IntPtr((long)uid);
+                    if (TrayUsesClick(pid))
+                    {
+                        NativeMethods.PostMessage(iconHwnd, callback, w, new IntPtr(NativeMethods.WM_LBUTTONDOWN));
+                        NativeMethods.PostMessage(iconHwnd, callback, w, new IntPtr(NativeMethods.WM_LBUTTONUP));
+                    }
+                    else
+                    {
+                        IntPtr clickResult;
+                        NativeMethods.SendMessageTimeout(iconHwnd, callback, w,
+                            new IntPtr(NativeMethods.WM_LBUTTONDBLCLK),
+                            NativeMethods.SMTO_ABORTIFHUNG, 500, out clickResult);
+                    }
+                    if (appHwnd != IntPtr.Zero && NativeMethods.IsWindow(appHwnd))
+                        NativeMethods.SetForegroundWindow(appHwnd);
+                    return true;
+                }
+            }
+            finally
+            {
+                if (remote != IntPtr.Zero)
+                    NativeMethods.VirtualFreeEx(process, remote, UIntPtr.Zero, NativeMethods.MEM_RELEASE);
+                NativeMethods.CloseHandle(process);
+            }
+            return false;
+        }
+
+        private static bool TrayUsesClick(uint pid)
+        {
+            string name = ProcessNameOf(pid);
+            return string.Equals(name, "QQ", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "QQEX", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "TIM", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool SameProcessName(uint a, uint b)
+        {
+            string left = ProcessNameOf(a);
+            string right = ProcessNameOf(b);
+            return !string.IsNullOrEmpty(left) &&
+                string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string ProcessNameOf(uint pid)
+        {
+            try
+            {
+                using (Process process = Process.GetProcessById((int)pid))
+                    return process.ProcessName;
+            }
+            catch { return null; }
+        }
+
         private static void ForceForeground(IntPtr hwnd)
         {
             if (hwnd == IntPtr.Zero || !NativeMethods.IsWindow(hwnd)) return;
 
-            if (NativeMethods.IsIconic(hwnd))
-                NativeMethods.ShowWindow(hwnd, NativeMethods.SW_RESTORE);
-            else
+            if (InTray(hwnd) && ActivateTrayIcon(hwnd))
+            {
+                Log.Write("activate tray hwnd=" + hwnd);
+                return;
+            }
+
+            IntPtr restoreResult;
+            NativeMethods.SendMessageTimeout(hwnd, NativeMethods.WM_SYSCOMMAND,
+                new IntPtr(NativeMethods.SC_RESTORE), IntPtr.Zero,
+                NativeMethods.SMTO_ABORTIFHUNG, 300, out restoreResult);
+            NativeMethods.ShowWindow(hwnd, NativeMethods.SW_RESTORE);
+            NativeMethods.ShowWindow(hwnd, NativeMethods.SW_SHOW);
+            if (NativeMethods.IsIconic(hwnd) || !NativeMethods.IsWindowVisible(hwnd))
+            {
+                NativeMethods.SwitchToThisWindow(hwnd, true);
                 NativeMethods.ShowWindow(hwnd, NativeMethods.SW_SHOW);
+            }
 
             IntPtr foreground = NativeMethods.GetForegroundWindow();
             uint fgPid;
@@ -3710,6 +4147,8 @@ namespace lsle
                 case "DataGrip": return "DataGrip";
                 case "企业微信": return "企微";
                 case "WeChat": return "微信";
+                case "Weixin": return "微信";
+                case "WXWork": return "企微";
                 case "Microsoft Teams": return "Teams";
                 case "Mozilla Firefox": return "Firefox";
                 default: return name;
