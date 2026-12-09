@@ -163,6 +163,12 @@ namespace lsle
         public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
         [DllImport("user32.dll")]
+        public static extern bool GetWindowPlacement(IntPtr hWnd, ref WINDOWPLACEMENT lpwndpl);
+
+        [DllImport("user32.dll")]
+        public static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);
+
+        [DllImport("user32.dll")]
         public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
 
         [DllImport("kernel32.dll")]
@@ -186,6 +192,30 @@ namespace lsle
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, IntPtr wParam,
             IntPtr lParam, uint flags, uint timeout, out IntPtr result);
+
+        [DllImport("user32.dll")]
+        public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr childAfter, string className, string windowName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr VirtualAllocEx(IntPtr hProcess, IntPtr lpAddress, UIntPtr dwSize, uint flAllocationType, uint flProtect);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool VirtualFreeEx(IntPtr hProcess, IntPtr lpAddress, UIntPtr dwSize, uint dwFreeType);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool ReadProcessMemory(IntPtr hProcess, IntPtr lpBaseAddress, byte[] lpBuffer, int size, out int read);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool CloseHandle(IntPtr hObject);
 
         [DllImport("dwmapi.dll")]
         public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
@@ -240,6 +270,17 @@ namespace lsle
         }
 
         [StructLayout(LayoutKind.Sequential)]
+        public struct WINDOWPLACEMENT
+        {
+            public int length;
+            public int flags;
+            public int showCmd;
+            public POINT ptMinPosition;
+            public POINT ptMaxPosition;
+            public RECT rcNormalPosition;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
         public struct SIZE
         {
             public int cx;
@@ -283,6 +324,20 @@ namespace lsle
         public const int SW_MINIMIZE = 6;
         public const int SW_RESTORE = 9;
         public const int SW_SHOW = 5;
+        public const uint WM_SYSCOMMAND = 0x0112;
+        public const int SC_RESTORE = 0xF120;
+        public const int WM_LBUTTONDOWN = 0x0201;
+        public const int WM_LBUTTONUP = 0x0202;
+        public const int WM_LBUTTONDBLCLK = 0x0203;
+        public const uint TB_BUTTONCOUNT = 0x0418;
+        public const uint TB_GETBUTTON = 0x0417;
+        public const uint PROCESS_VM_OPERATION = 0x0008;
+        public const uint PROCESS_VM_READ = 0x0010;
+        public const uint PROCESS_VM_WRITE = 0x0020;
+        public const uint PROCESS_QUERY_INFORMATION = 0x0400;
+        public const uint MEM_COMMIT = 0x1000;
+        public const uint MEM_RELEASE = 0x8000;
+        public const uint PAGE_READWRITE = 0x04;
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode, EntryPoint = "ShellExecuteW")]
         public static extern IntPtr ShellExecute(IntPtr hwnd, string operation, string file,
@@ -421,6 +476,9 @@ namespace lsle
                 return true;
             }, IntPtr.Zero);
 
+            try { CollectBackground(ownPid, order, found); }
+            catch (Exception ex) { Log.Write("scan background: " + ex.Message); }
+
             List<AppItem> list = new List<AppItem>(found.Values);
             list.Sort(delegate(AppItem a, AppItem b) { return a.Order.CompareTo(b.Order); });
             return list;
@@ -528,6 +586,236 @@ namespace lsle
             w.Hwnd = hwnd;
             w.Title = title;
             app.Windows.Add(w);
+        }
+
+        private sealed class BgPick
+        {
+            public string Key;
+            public string ExePath;
+            public string Name;
+            public string Title;
+            public IntPtr Hwnd;
+            public int Area;
+        }
+
+        private sealed class MessengerProc
+        {
+            public string ExePath;
+            public string Name;
+            public IntPtr Hwnd;
+        }
+
+        private static readonly Dictionary<string, string> MessengerProcesses =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "Weixin", "微信" },
+                { "WeChat", "微信" },
+                { "WXWork", "企业微信" },
+                { "QQ", "QQ" },
+                { "QQEX", "QQ" },
+                { "TIM", "TIM" },
+                { "DingTalk", "钉钉" },
+                { "Feishu", "飞书" },
+                { "Lark", "飞书" },
+                { "Telegram", "Telegram" },
+                { "Discord", "Discord" },
+                { "Slack", "Slack" },
+                { "WhatsApp", "WhatsApp" },
+                { "Skype", "Skype" },
+                { "Teams", "Teams" },
+                { "ms-teams", "Teams" },
+                { "Line", "Line" }
+            };
+
+        public static bool IsMessengerName(string procName)
+        {
+            return !string.IsNullOrEmpty(procName) && MessengerProcesses.ContainsKey(procName);
+        }
+
+        private static Dictionary<uint, MessengerProc> FindMessengers(int ownPid)
+        {
+            Dictionary<uint, MessengerProc> map = new Dictionary<uint, MessengerProc>();
+            Process[] list;
+            try { list = Process.GetProcesses(); }
+            catch { return map; }
+            for (int i = 0; i < list.Length; i++)
+            {
+                Process process = list[i];
+                try
+                {
+                    if (process.Id == ownPid) continue;
+                    string procName = process.ProcessName;
+                    string display;
+                    if (string.IsNullOrEmpty(procName) ||
+                        !MessengerProcesses.TryGetValue(procName, out display)) continue;
+                    MessengerProc info = new MessengerProc();
+                    info.Name = display;
+                    try
+                    {
+                        ProcessModule mod = process.MainModule;
+                        if (mod != null) info.ExePath = mod.FileName;
+                    }
+                    catch { }
+                    try { info.Hwnd = process.MainWindowHandle; }
+                    catch { }
+                    map[(uint)process.Id] = info;
+                }
+                catch { }
+                finally
+                {
+                    try { process.Dispose(); } catch { }
+                }
+            }
+            return map;
+        }
+
+        private static void CollectBackground(int ownPid, OrderState order,
+            Dictionary<string, AppItem> found)
+        {
+            Dictionary<uint, MessengerProc> messengers = FindMessengers(ownPid);
+            if (messengers.Count == 0) return;
+
+            Dictionary<string, BgPick> best =
+                new Dictionary<string, BgPick>(StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<uint, MessengerProc> pair in messengers)
+            {
+                MessengerProc info = pair.Value;
+                if (found.ContainsKey(MessengerKey(info))) continue;
+                if (info.Hwnd == IntPtr.Zero) continue;
+                try { ConsiderBackground(info.Hwnd, messengers, found, best); }
+                catch (Exception ex) { Log.Write("scan background window: " + ex.Message); }
+            }
+            Dictionary<uint, MessengerProc> pending = new Dictionary<uint, MessengerProc>();
+            foreach (KeyValuePair<uint, MessengerProc> pair in messengers)
+            {
+                string key = MessengerKey(pair.Value);
+                if (found.ContainsKey(key) || best.ContainsKey(key)) continue;
+                pending[pair.Key] = pair.Value;
+            }
+            if (pending.Count > 0)
+            {
+                NativeMethods.EnumWindows(delegate(IntPtr hwnd, IntPtr lparam)
+                {
+                    try { ConsiderBackground(hwnd, pending, found, best); }
+                    catch (Exception ex) { Log.Write("scan background window: " + ex.Message); }
+                    return true;
+                }, IntPtr.Zero);
+            }
+
+            foreach (KeyValuePair<string, BgPick> pair in best)
+            {
+                if (found.ContainsKey(pair.Key)) continue;
+                BgPick pick = pair.Value;
+                AppItem app = new AppItem();
+                app.Key = pick.Key;
+                app.ExePath = pick.ExePath;
+                app.Name = pick.Name;
+                app.Order = order.Get(pick.Key);
+                app.IconHwnd = pick.Hwnd;
+                WindowRef w = new WindowRef();
+                w.Hwnd = pick.Hwnd;
+                w.Title = pick.Title;
+                app.Windows.Add(w);
+                found[pick.Key] = app;
+            }
+        }
+
+        private static void ConsiderBackground(IntPtr hwnd,
+            Dictionary<uint, MessengerProc> messengers, Dictionary<string, AppItem> found,
+            Dictionary<string, BgPick> best)
+        {
+            uint pid;
+            NativeMethods.GetWindowThreadProcessId(hwnd, out pid);
+            MessengerProc info;
+            if (!messengers.TryGetValue(pid, out info)) return;
+
+            string key = MessengerKey(info);
+            if (found.ContainsKey(key)) return;
+
+            StringBuilder cls = new StringBuilder(256);
+            NativeMethods.GetClassName(hwnd, cls, cls.Capacity);
+            string className = cls.ToString();
+            int len = NativeMethods.GetWindowTextLength(hwnd);
+            if (len <= 0) return;
+            StringBuilder sb = new StringBuilder(len + 1);
+            NativeMethods.GetWindowText(hwnd, sb, sb.Capacity);
+            string title = (sb.ToString() ?? "").Trim();
+            if (title.Length == 0) return;
+            if (IsHelperWindow(className, title)) return;
+
+            IntPtr owner = NativeMethods.GetWindow(hwnd, NativeMethods.GW_OWNER);
+            if (owner != IntPtr.Zero) return;
+
+            int cloaked;
+            if (NativeMethods.DwmGetWindowAttribute(hwnd, (int)NativeMethods.DWMWA_CLOAKED,
+                    out cloaked, sizeof(int)) == 0 && cloaked != 0) return;
+
+            int width;
+            int height;
+            if (!TryNormalSize(hwnd, out width, out height)) return;
+            if (width < 400 || height < 300) return;
+
+            string name = info.Name;
+
+            BgPick pick = new BgPick();
+            pick.Key = key;
+            pick.ExePath = info.ExePath;
+            pick.Name = name;
+            pick.Title = title;
+            pick.Hwnd = hwnd;
+            pick.Area = width * height;
+
+            BgPick prev;
+            if (!best.TryGetValue(key, out prev) || pick.Area > prev.Area)
+                best[key] = pick;
+        }
+
+        private static string MessengerKey(MessengerProc info)
+        {
+            if (!string.IsNullOrEmpty(info.ExePath))
+                return "exe:" + info.ExePath.ToLowerInvariant();
+            return "name:" + info.Name.ToLowerInvariant();
+        }
+
+        private static bool IsHelperWindow(string className, string title)
+        {
+            if (SkipClasses.Contains(className) || SkipTitles.Contains(title)) return true;
+            if (string.Equals(title, className, StringComparison.OrdinalIgnoreCase)) return true;
+            string[] classParts = new string[]
+            {
+                "IME", "MSCTF", "Shadow", "Tooltip", "tooltips", "GDI+",
+                "MessageWindow", "SystemMessage", "PowerMessage", "Thread Task",
+                "Device Monitor", "TrayIcon", "WebViewInitial", "OpenAPI",
+                "TitleBar", "SearchResult", "Dummy"
+            };
+            for (int i = 0; i < classParts.Length; i++)
+            {
+                if (className.IndexOf(classParts[i], StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+            }
+            string[] titleParts = new string[]
+            {
+                "Hidden", "Task Host", "Monitor", "Toolkit", "IPC", "Channel",
+                "Notification", "PowerManager"
+            };
+            for (int i = 0; i < titleParts.Length; i++)
+            {
+                if (title.IndexOf(titleParts[i], StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool TryNormalSize(IntPtr hwnd, out int width, out int height)
+        {
+            width = 0;
+            height = 0;
+            NativeMethods.WINDOWPLACEMENT place = new NativeMethods.WINDOWPLACEMENT();
+            place.length = Marshal.SizeOf(typeof(NativeMethods.WINDOWPLACEMENT));
+            if (!NativeMethods.GetWindowPlacement(hwnd, ref place)) return false;
+            width = place.rcNormalPosition.Right - place.rcNormalPosition.Left;
+            height = place.rcNormalPosition.Bottom - place.rcNormalPosition.Top;
+            return width > 0 && height > 0;
         }
 
         private static string DeriveName(string title, string className)
@@ -1173,6 +1461,27 @@ namespace lsle
         private int _orpheusReleaseGen;
         private OrpheusQuiet _orpheusLive;
         private double _collapsedWidth = CollapsedW;
+        private TextBlock _btGlyph;
+        private TextBlock _btLabel;
+        private Grid _brandSlot;
+        private TranslateTransform _brandShift;
+        private TranslateTransform _btShift;
+        private ScaleTransform _btScale;
+        private bool _btActive;
+        private bool _btRolling;
+        private bool _btLeaving;
+        private int _btGen;
+        private int _btShownGen;
+        private string _btToastName;
+        private DispatcherTimer _btTimer;
+        private Windows.Devices.Enumeration.DeviceWatcher _btWatcher;
+        private bool _btReady;
+        private readonly Dictionary<string, bool> _btConnected =
+            new Dictionary<string, bool>(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> _btNames =
+            new Dictionary<string, string>(StringComparer.Ordinal);
+        private readonly Dictionary<string, DateTime> _btToastAt =
+            new Dictionary<string, DateTime>(StringComparer.Ordinal);
 
         public IslandWindow(bool startExpanded, bool menuTest)
         {
@@ -1222,6 +1531,7 @@ namespace lsle
             _mediaTimer.Tick += delegate { PollNowPlaying(); };
             _mediaTimer.Start();
             PollNowPlaying();
+            StartBluetoothWatch();
 
             _collapseTimer = new DispatcherTimer(DispatcherPriority.Background);
             _collapseTimer.Interval = TimeSpan.FromMilliseconds(_collapseDelayMs);
@@ -1931,6 +2241,7 @@ namespace lsle
                 ShowPauseIcon(true);
                 UpdateTransport();
                 ApplyCollapsedWidth();
+                if (_btActive) PresentBluetoothToast();
                 return;
             }
 
@@ -1983,6 +2294,7 @@ namespace lsle
             UpdateTransport();
             ApplyCollapsedWidth();
             if (!_mediaHasCover) MaybeLookupCover(title);
+            if (_btActive) PresentBluetoothToast();
         }
 
         private void MaybeLookupCover(string title)
@@ -2157,6 +2469,14 @@ namespace lsle
 
         private double CollapsedTargetWidth()
         {
+            if (_btActive && _btLabel != null)
+            {
+                _btLabel.Measure(new Size(double.PositiveInfinity, CollapsedH));
+                double btNeed = 15 + 16 + 8 + _btLabel.DesiredSize.Width + 15;
+                if (btNeed < CollapsedW) return CollapsedW;
+                if (btNeed > 440) return 440;
+                return Math.Ceiling(btNeed);
+            }
             if (_brandText == null || string.IsNullOrEmpty(_mediaTitle)) return CollapsedW;
             _brandText.Measure(new Size(double.PositiveInfinity, CollapsedH));
             double extra = 0;
@@ -2443,7 +2763,7 @@ namespace lsle
             if (_transport != null) _transport.Visibility = state;
             if (_transportExpanded != null) _transportExpanded.Visibility = state;
             if (_countText != null)
-                _countText.Visibility = on ? Visibility.Collapsed : Visibility.Visible;
+                _countText.Visibility = on || _btRolling ? Visibility.Collapsed : Visibility.Visible;
             if (_caption != null)
                 _caption.Visibility = on ? Visibility.Collapsed : Visibility.Visible;
             if (_expanded) FitExpandedWidth();
@@ -2819,6 +3139,364 @@ namespace lsle
             Log.Write("media open");
         }
 
+        private void StartBluetoothWatch()
+        {
+            try
+            {
+                string selector =
+                    "System.Devices.Aep.ProtocolId:=\"{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}\""
+                    + " OR System.Devices.Aep.ProtocolId:=\"{bb7bb05e-5972-42b5-94fc-76eaa7084d49}\"";
+                string[] extra = new string[] { "System.Devices.Aep.IsConnected" };
+                _btWatcher = Windows.Devices.Enumeration.DeviceInformation.CreateWatcher(
+                    selector, extra, Windows.Devices.Enumeration.DeviceInformationKind.AssociationEndpoint);
+                _btWatcher.Added += OnBluetoothAdded;
+                _btWatcher.Updated += OnBluetoothUpdated;
+                _btWatcher.Removed += OnBluetoothRemoved;
+                _btWatcher.EnumerationCompleted += OnBluetoothEnumerated;
+                _btWatcher.Stopped += OnBluetoothStopped;
+                _btWatcher.Start();
+                Log.Write("bluetooth watch " + _btWatcher.Status);
+            }
+            catch (Exception ex)
+            {
+                Log.Write("bluetooth watch: " + ex.Message);
+            }
+        }
+
+        private void OnBluetoothAdded(Windows.Devices.Enumeration.DeviceWatcher sender,
+            Windows.Devices.Enumeration.DeviceInformation info)
+        {
+            if (info == null) return;
+            bool connected;
+            try { connected = ReadBluetoothConnected(info.Properties); }
+            catch (Exception ex)
+            {
+                Log.Write("bluetooth added: " + ex.Message);
+                return;
+            }
+            string id = info.Id;
+            string name = CleanBluetoothName(info.Name);
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                _btConnected[id] = connected;
+                if (!string.IsNullOrEmpty(name)) _btNames[id] = name;
+                if (_btReady && connected) ShowBluetoothToast(id, name);
+            }));
+        }
+
+        private void OnBluetoothUpdated(Windows.Devices.Enumeration.DeviceWatcher sender,
+            Windows.Devices.Enumeration.DeviceInformationUpdate update)
+        {
+            if (update == null) return;
+            bool hasConnected = false;
+            bool connected = false;
+            object value;
+            if (update.Properties != null &&
+                update.Properties.TryGetValue("System.Devices.Aep.IsConnected", out value) &&
+                value is bool)
+            {
+                hasConnected = true;
+                connected = (bool)value;
+            }
+            if (!hasConnected) return;
+            string id = update.Id;
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                bool was;
+                _btConnected.TryGetValue(id, out was);
+                _btConnected[id] = connected;
+                if (_btReady && connected && !was)
+                {
+                    string name;
+                    _btNames.TryGetValue(id, out name);
+                    ShowBluetoothToast(id, name);
+                }
+            }));
+        }
+
+        private void OnBluetoothRemoved(Windows.Devices.Enumeration.DeviceWatcher sender,
+            Windows.Devices.Enumeration.DeviceInformationUpdate update)
+        {
+            if (update == null) return;
+            string id = update.Id;
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                _btConnected.Remove(id);
+                _btNames.Remove(id);
+            }));
+        }
+
+        private void OnBluetoothEnumerated(Windows.Devices.Enumeration.DeviceWatcher sender, object args)
+        {
+            Log.Write("bluetooth enumerated");
+            Dispatcher.BeginInvoke(new Action(delegate { _btReady = true; }));
+        }
+
+        private void OnBluetoothStopped(Windows.Devices.Enumeration.DeviceWatcher sender, object args)
+        {
+            Log.Write("bluetooth stopped");
+        }
+
+        private static bool ReadBluetoothConnected(IReadOnlyDictionary<string, object> props)
+        {
+            object value;
+            if (props != null &&
+                props.TryGetValue("System.Devices.Aep.IsConnected", out value) &&
+                value is bool)
+                return (bool)value;
+            return false;
+        }
+
+        private static string CleanBluetoothName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return null;
+            name = name.Trim();
+            if (name.Length == 0) return null;
+            if (name.IndexOf("适配器", StringComparison.OrdinalIgnoreCase) >= 0) return null;
+            if (name.IndexOf("Adapter", StringComparison.OrdinalIgnoreCase) >= 0) return null;
+            if (name.IndexOf("枚举", StringComparison.OrdinalIgnoreCase) >= 0) return null;
+            if (name.IndexOf("Enumerator", StringComparison.OrdinalIgnoreCase) >= 0) return null;
+            if (string.Equals(name, "Bluetooth", StringComparison.OrdinalIgnoreCase)) return null;
+            return name;
+        }
+
+        private void ShowBluetoothToast(string id, string name)
+        {
+            if (string.IsNullOrEmpty(name))
+            {
+                _btNames.TryGetValue(id, out name);
+            }
+            name = CleanBluetoothName(name);
+            if (string.IsNullOrEmpty(name)) return;
+            DateTime last;
+            if (_btToastAt.TryGetValue(id, out last) && (DateTime.UtcNow - last).TotalSeconds < 8)
+                return;
+            _btToastAt[id] = DateTime.UtcNow;
+            _btToastName = name;
+            _btActive = true;
+            _btRolling = true;
+            _btLeaving = false;
+            int gen = ++_btGen;
+            PresentBluetoothToast();
+            if (_btTimer == null)
+            {
+                _btTimer = new DispatcherTimer();
+                _btTimer.Interval = TimeSpan.FromMilliseconds(2400);
+            }
+            _btTimer.Stop();
+            _btTimer.Tick -= OnBluetoothToastTick;
+            _btTimer.Tick += OnBluetoothToastTick;
+            _btTimer.Tag = gen;
+            _btTimer.Start();
+            Log.Write("bluetooth connected: " + name);
+        }
+
+        private void OnBluetoothToastTick(object sender, EventArgs e)
+        {
+            DispatcherTimer timer = sender as DispatcherTimer;
+            if (timer != null) timer.Stop();
+            int gen = timer != null && timer.Tag is int ? (int)timer.Tag : 0;
+            if (gen != _btGen) return;
+            EndBluetoothToast();
+        }
+
+        private void PresentBluetoothToast()
+        {
+            if (_brandText == null || _btGlyph == null || _btLabel == null) return;
+            string name = string.IsNullOrEmpty(_btToastName) ? "蓝牙设备" : _btToastName;
+            _brandMark.Visibility = Visibility.Collapsed;
+            _coverHost.Visibility = Visibility.Collapsed;
+            _btGlyph.Visibility = Visibility.Visible;
+            _btLabel.Text = name;
+            _btLabel.ToolTip = "已连接 " + name;
+            if (_countText != null) _countText.Visibility = Visibility.Collapsed;
+            if (_expanded && _caption != null) _caption.Text = "蓝牙已连接";
+            ApplyCollapsedWidth();
+            if (_btShownGen == _btGen) return;
+            _btShownGen = _btGen;
+            _btScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            _btScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            DoubleAnimation pop = new DoubleAnimation(0.2, 1,
+                new Duration(TimeSpan.FromMilliseconds(420)));
+            pop.EasingFunction = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.55 };
+            _btScale.BeginAnimation(ScaleTransform.ScaleXProperty, pop);
+            _btScale.BeginAnimation(ScaleTransform.ScaleYProperty, pop);
+            _btGlyph.BeginAnimation(UIElement.OpacityProperty, null);
+            DoubleAnimation fade = new DoubleAnimation(0.2, 1,
+                new Duration(TimeSpan.FromMilliseconds(420)));
+            fade.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
+            _btGlyph.BeginAnimation(UIElement.OpacityProperty, fade);
+            RollBluetoothText(true, _btGen);
+        }
+
+        private void EndBluetoothToast()
+        {
+            if (!_btRolling || _btLeaving) return;
+            _btLeaving = true;
+            int gen = _btGen;
+            if (_btGlyph != null)
+            {
+                _btGlyph.BeginAnimation(UIElement.OpacityProperty, null);
+                DoubleAnimation fade = new DoubleAnimation(_btGlyph.Opacity, 0,
+                    new Duration(TimeSpan.FromMilliseconds(500)));
+                fade.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseInOut };
+                _btGlyph.BeginAnimation(UIElement.OpacityProperty, fade);
+            }
+            if (_btScale != null)
+            {
+                _btScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                _btScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                DoubleAnimation shrink = new DoubleAnimation(1, 0.72,
+                    new Duration(TimeSpan.FromMilliseconds(500)));
+                shrink.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseInOut };
+                _btScale.BeginAnimation(ScaleTransform.ScaleXProperty, shrink);
+                _btScale.BeginAnimation(ScaleTransform.ScaleYProperty, shrink);
+            }
+            RollBluetoothText(false, gen);
+        }
+
+        private void RollBluetoothText(bool inward, int gen)
+        {
+            if (_brandText == null || _btLabel == null || _brandShift == null || _btShift == null)
+            {
+                if (!inward) FinishBluetoothToast(gen);
+                return;
+            }
+            double travel = CollapsedH;
+            if (_brandSlot != null && _brandSlot.ActualHeight > 8)
+                travel = _brandSlot.ActualHeight;
+
+            _brandShift.BeginAnimation(TranslateTransform.YProperty, null);
+            _btShift.BeginAnimation(TranslateTransform.YProperty, null);
+            _brandText.BeginAnimation(UIElement.OpacityProperty, null);
+            _btLabel.BeginAnimation(UIElement.OpacityProperty, null);
+
+            Duration dur = new Duration(TimeSpan.FromMilliseconds(500));
+            CubicEase ease = new CubicEase();
+            ease.EasingMode = EasingMode.EaseInOut;
+            ease.Freeze();
+
+            _brandText.Visibility = Visibility.Visible;
+            _btLabel.Visibility = Visibility.Visible;
+
+            double brandFrom = inward ? 0 : travel;
+            double brandTo = inward ? travel : 0;
+            double btFrom = inward ? -travel : 0;
+            double btTo = inward ? 0 : -travel;
+            double brandOpFrom = inward ? 1 : 0;
+            double brandOpTo = inward ? 0 : 1;
+            double btOpFrom = inward ? 0 : 1;
+            double btOpTo = inward ? 1 : 0;
+
+            _brandShift.Y = brandFrom;
+            _btShift.Y = btFrom;
+            _brandText.Opacity = brandOpFrom;
+            _btLabel.Opacity = btOpFrom;
+
+            DoubleAnimation brandY = new DoubleAnimation(brandFrom, brandTo, dur);
+            brandY.EasingFunction = ease;
+            DoubleAnimation brandOp = new DoubleAnimation(brandOpFrom, brandOpTo, dur);
+            brandOp.EasingFunction = ease;
+            DoubleAnimation btY = new DoubleAnimation(btFrom, btTo, dur);
+            btY.EasingFunction = ease;
+            DoubleAnimation btOp = new DoubleAnimation(btOpFrom, btOpTo, dur);
+            btOp.EasingFunction = ease;
+            if (!inward)
+            {
+                btOp.Completed += delegate(object sender, EventArgs e)
+                {
+                    Clock clock = sender as Clock;
+                    if (clock != null && clock.CurrentState != ClockState.Filling) return;
+                    FinishBluetoothToast(gen);
+                };
+            }
+
+            _brandShift.BeginAnimation(TranslateTransform.YProperty, brandY);
+            _brandText.BeginAnimation(UIElement.OpacityProperty, brandOp);
+            _btShift.BeginAnimation(TranslateTransform.YProperty, btY);
+            _btLabel.BeginAnimation(UIElement.OpacityProperty, btOp);
+        }
+
+        private void FinishBluetoothToast(int gen)
+        {
+            if (gen != _btGen) return;
+            _btActive = false;
+            _btRolling = false;
+            _btLeaving = false;
+            if (_btGlyph != null)
+            {
+                _btGlyph.BeginAnimation(UIElement.OpacityProperty, null);
+                _btGlyph.Opacity = 1;
+                _btGlyph.Visibility = Visibility.Collapsed;
+            }
+            if (_btScale != null)
+            {
+                _btScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                _btScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                _btScale.ScaleX = 1;
+                _btScale.ScaleY = 1;
+            }
+            if (_btShift != null)
+            {
+                _btShift.BeginAnimation(TranslateTransform.YProperty, null);
+                _btShift.Y = 0;
+            }
+            if (_btLabel != null)
+            {
+                _btLabel.BeginAnimation(UIElement.OpacityProperty, null);
+                _btLabel.Opacity = 0;
+                _btLabel.Visibility = Visibility.Collapsed;
+            }
+            if (_brandShift != null)
+            {
+                _brandShift.BeginAnimation(TranslateTransform.YProperty, null);
+                _brandShift.Y = 0;
+            }
+            if (_brandText != null)
+            {
+                _brandText.BeginAnimation(UIElement.OpacityProperty, null);
+                _brandText.Opacity = 1;
+            }
+            if (_expanded && _caption != null && _caption.Text == "蓝牙已连接")
+                _caption.Text = "点击切换";
+            if (!string.IsNullOrEmpty(_mediaTitle))
+            {
+                if (_brandText != null)
+                {
+                    _brandText.Text = _mediaTitle;
+                    _brandText.ToolTip = _mediaTitle;
+                }
+                if (_mediaHasCover)
+                {
+                    _coverHost.Visibility = Visibility.Visible;
+                    _brandMark.Visibility = Visibility.Collapsed;
+                }
+                else
+                {
+                    _coverHost.Visibility = Visibility.Collapsed;
+                    _brandMark.Visibility = Visibility.Visible;
+                }
+            }
+            else if (_brandText != null)
+            {
+                _brandText.Text = "lsle岛";
+                _brandText.ToolTip = null;
+                if (_coverHost != null) _coverHost.Visibility = Visibility.Collapsed;
+                if (_brandMark != null) _brandMark.Visibility = Visibility.Visible;
+            }
+            if (_countText != null)
+            {
+                bool mediaOn = _transport != null && _transport.Visibility == Visibility.Visible;
+                _countText.Visibility = mediaOn ? Visibility.Collapsed : Visibility.Visible;
+                if (!mediaOn)
+                {
+                    int count = _apps == null ? 0 : _apps.Count;
+                    _countText.Text = count == 0 ? "就绪" : count + " 个应用";
+                }
+            }
+            ApplyCollapsedWidth();
+        }
+
         private Grid BuildCollapsed()
         {
             Grid g = new Grid();
@@ -2862,6 +3540,21 @@ namespace lsle
             Grid.SetColumn(mark, 0);
             g.Children.Add(mark);
 
+            TextBlock bt = new TextBlock();
+            bt.Text = "\uE702";
+            bt.FontFamily = new FontFamily("Segoe MDL2 Assets");
+            bt.FontSize = 15;
+            bt.Foreground = new SolidColorBrush(Color.FromRgb(0x64, 0xD2, 0xFF));
+            bt.HorizontalAlignment = HorizontalAlignment.Center;
+            bt.VerticalAlignment = VerticalAlignment.Center;
+            bt.Visibility = Visibility.Collapsed;
+            bt.RenderTransformOrigin = new Point(0.5, 0.5);
+            _btScale = new ScaleTransform(1, 1);
+            bt.RenderTransform = _btScale;
+            _btGlyph = bt;
+            Grid.SetColumn(bt, 0);
+            g.Children.Add(bt);
+
             _coverHost = new Border();
             _coverHost.Width = 22;
             _coverHost.Height = 22;
@@ -2878,19 +3571,43 @@ namespace lsle
             Grid.SetColumn(_coverHost, 0);
             g.Children.Add(_coverHost);
 
+            Grid slot = new Grid();
+            slot.Margin = new Thickness(8, 0, 0, 0);
+            slot.VerticalAlignment = VerticalAlignment.Stretch;
+            slot.ClipToBounds = true;
+            _brandSlot = slot;
+
             TextBlock brand = new TextBlock();
             brand.Text = "lsle岛";
             brand.FontSize = 12.5;
             brand.FontWeight = FontWeights.SemiBold;
             brand.Foreground = new SolidColorBrush(Color.FromRgb(0xF2, 0xF2, 0xF7));
             brand.VerticalAlignment = VerticalAlignment.Center;
-            brand.Margin = new Thickness(8, 0, 0, 0);
             brand.TextTrimming = TextTrimming.CharacterEllipsis;
             brand.TextWrapping = TextWrapping.NoWrap;
             brand.MaxWidth = 260;
+            _brandShift = new TranslateTransform(0, 0);
+            brand.RenderTransform = _brandShift;
             _brandText = brand;
-            Grid.SetColumn(brand, 1);
-            g.Children.Add(brand);
+            slot.Children.Add(brand);
+
+            TextBlock toast = new TextBlock();
+            toast.FontSize = 12.5;
+            toast.FontWeight = FontWeights.SemiBold;
+            toast.Foreground = new SolidColorBrush(Color.FromRgb(0xF2, 0xF2, 0xF7));
+            toast.VerticalAlignment = VerticalAlignment.Center;
+            toast.TextTrimming = TextTrimming.CharacterEllipsis;
+            toast.TextWrapping = TextWrapping.NoWrap;
+            toast.MaxWidth = 260;
+            toast.Opacity = 0;
+            toast.Visibility = Visibility.Collapsed;
+            _btShift = new TranslateTransform(0, 0);
+            toast.RenderTransform = _btShift;
+            _btLabel = toast;
+            slot.Children.Add(toast);
+
+            Grid.SetColumn(slot, 1);
+            g.Children.Add(slot);
 
             _countText = new TextBlock();
             _countText.Text = "就绪";
@@ -3412,7 +4129,8 @@ namespace lsle
                 List<AppItem> apps = WindowScanner.Scan(ownPid, _order);
                 _apps = apps;
 
-                _countText.Text = apps.Count == 0 ? "就绪" : apps.Count + " 个应用";
+                if (!_btActive)
+                    _countText.Text = apps.Count == 0 ? "就绪" : apps.Count + " 个应用";
                 _headerCount.Text = "· " + apps.Count + " 个应用";
 
                 StringBuilder sig = new StringBuilder();
@@ -3657,14 +4375,163 @@ namespace lsle
             ForceForeground(target);
         }
 
+        private static bool InTray(IntPtr hwnd)
+        {
+            uint pid;
+            NativeMethods.GetWindowThreadProcessId(hwnd, out pid);
+            if (pid == 0) return false;
+            string name = null;
+            try
+            {
+                using (Process process = Process.GetProcessById((int)pid))
+                    name = process.ProcessName;
+            }
+            catch { return false; }
+            if (!WindowScanner.IsMessengerName(name)) return false;
+            if (!NativeMethods.IsWindowVisible(hwnd) || NativeMethods.IsIconic(hwnd)) return true;
+            NativeMethods.RECT rect;
+            if (NativeMethods.GetWindowRect(hwnd, out rect) && rect.Left <= -20000) return true;
+            return false;
+        }
+
+        private static bool ActivateTrayIcon(IntPtr hwnd)
+        {
+            uint pid;
+            NativeMethods.GetWindowThreadProcessId(hwnd, out pid);
+            if (pid == 0) return false;
+            IntPtr tray = NativeMethods.FindWindow("Shell_TrayWnd", null);
+            IntPtr notify = NativeMethods.FindWindowEx(tray, IntPtr.Zero, "TrayNotifyWnd", null);
+            IntPtr pager = NativeMethods.FindWindowEx(notify, IntPtr.Zero, "SysPager", null);
+            IntPtr overflow = NativeMethods.FindWindow("NotifyIconOverflowWindow", null);
+            IntPtr[] bars = new IntPtr[]
+            {
+                NativeMethods.FindWindowEx(pager, IntPtr.Zero, "ToolbarWindow32", null),
+                NativeMethods.FindWindowEx(notify, IntPtr.Zero, "ToolbarWindow32", null),
+                NativeMethods.FindWindowEx(overflow, IntPtr.Zero, "ToolbarWindow32", null)
+            };
+            for (int i = 0; i < bars.Length; i++)
+            {
+                if (bars[i] != IntPtr.Zero && ClickTrayBar(bars[i], pid, hwnd)) return true;
+            }
+            return false;
+        }
+
+        private static bool ClickTrayBar(IntPtr bar, uint pid, IntPtr appHwnd)
+        {
+            uint explorerPid;
+            NativeMethods.GetWindowThreadProcessId(bar, out explorerPid);
+            if (explorerPid == 0) return false;
+            uint access = NativeMethods.PROCESS_VM_OPERATION | NativeMethods.PROCESS_VM_READ |
+                NativeMethods.PROCESS_VM_WRITE | NativeMethods.PROCESS_QUERY_INFORMATION;
+            IntPtr process = NativeMethods.OpenProcess(access, false, explorerPid);
+            if (process == IntPtr.Zero) return false;
+            IntPtr remote = IntPtr.Zero;
+            try
+            {
+                remote = NativeMethods.VirtualAllocEx(process, IntPtr.Zero, new UIntPtr(64),
+                    NativeMethods.MEM_COMMIT, NativeMethods.PAGE_READWRITE);
+                if (remote == IntPtr.Zero) return false;
+                IntPtr countResult;
+                IntPtr countReturn = NativeMethods.SendMessageTimeout(bar, NativeMethods.TB_BUTTONCOUNT,
+                    IntPtr.Zero, IntPtr.Zero, NativeMethods.SMTO_ABORTIFHUNG, 200, out countResult);
+                int count = countResult.ToInt32();
+                if (count <= 0) count = countReturn.ToInt32();
+                if (count <= 0 || count > 64) return false;
+                byte[] button = new byte[32];
+                byte[] data = new byte[16];
+                for (int i = 0; i < count; i++)
+                {
+                    IntPtr ignored;
+                    NativeMethods.SendMessageTimeout(bar, NativeMethods.TB_GETBUTTON,
+                        new IntPtr(i), remote, NativeMethods.SMTO_ABORTIFHUNG, 200, out ignored);
+                    int read;
+                    if (!NativeMethods.ReadProcessMemory(process, remote, button, button.Length, out read) || read < 24)
+                        continue;
+                    long dwData = BitConverter.ToInt64(button, 16);
+                    if (dwData == 0) continue;
+                    if (!NativeMethods.ReadProcessMemory(process, new IntPtr(dwData), data, data.Length, out read) || read < 16)
+                        continue;
+                    IntPtr iconHwnd = new IntPtr(BitConverter.ToInt64(data, 0));
+                    uint uid = BitConverter.ToUInt32(data, 8);
+                    uint callback = BitConverter.ToUInt32(data, 12);
+                    if (iconHwnd == IntPtr.Zero || callback == 0) continue;
+                    uint iconPid;
+                    NativeMethods.GetWindowThreadProcessId(iconHwnd, out iconPid);
+                    if (iconPid != pid && !SameProcessName(iconPid, pid)) continue;
+                    IntPtr w = new IntPtr((long)uid);
+                    if (TrayUsesClick(pid))
+                    {
+                        NativeMethods.PostMessage(iconHwnd, callback, w, new IntPtr(NativeMethods.WM_LBUTTONDOWN));
+                        NativeMethods.PostMessage(iconHwnd, callback, w, new IntPtr(NativeMethods.WM_LBUTTONUP));
+                    }
+                    else
+                    {
+                        IntPtr clickResult;
+                        NativeMethods.SendMessageTimeout(iconHwnd, callback, w,
+                            new IntPtr(NativeMethods.WM_LBUTTONDBLCLK),
+                            NativeMethods.SMTO_ABORTIFHUNG, 500, out clickResult);
+                    }
+                    if (appHwnd != IntPtr.Zero && NativeMethods.IsWindow(appHwnd))
+                        NativeMethods.SetForegroundWindow(appHwnd);
+                    return true;
+                }
+            }
+            finally
+            {
+                if (remote != IntPtr.Zero)
+                    NativeMethods.VirtualFreeEx(process, remote, UIntPtr.Zero, NativeMethods.MEM_RELEASE);
+                NativeMethods.CloseHandle(process);
+            }
+            return false;
+        }
+
+        private static bool TrayUsesClick(uint pid)
+        {
+            string name = ProcessNameOf(pid);
+            return string.Equals(name, "QQ", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "QQEX", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "TIM", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool SameProcessName(uint a, uint b)
+        {
+            string left = ProcessNameOf(a);
+            string right = ProcessNameOf(b);
+            return !string.IsNullOrEmpty(left) &&
+                string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string ProcessNameOf(uint pid)
+        {
+            try
+            {
+                using (Process process = Process.GetProcessById((int)pid))
+                    return process.ProcessName;
+            }
+            catch { return null; }
+        }
+
         private static void ForceForeground(IntPtr hwnd)
         {
             if (hwnd == IntPtr.Zero || !NativeMethods.IsWindow(hwnd)) return;
 
-            if (NativeMethods.IsIconic(hwnd))
-                NativeMethods.ShowWindow(hwnd, NativeMethods.SW_RESTORE);
-            else
+            if (InTray(hwnd) && ActivateTrayIcon(hwnd))
+            {
+                Log.Write("activate tray hwnd=" + hwnd);
+                return;
+            }
+
+            IntPtr restoreResult;
+            NativeMethods.SendMessageTimeout(hwnd, NativeMethods.WM_SYSCOMMAND,
+                new IntPtr(NativeMethods.SC_RESTORE), IntPtr.Zero,
+                NativeMethods.SMTO_ABORTIFHUNG, 300, out restoreResult);
+            NativeMethods.ShowWindow(hwnd, NativeMethods.SW_RESTORE);
+            NativeMethods.ShowWindow(hwnd, NativeMethods.SW_SHOW);
+            if (NativeMethods.IsIconic(hwnd) || !NativeMethods.IsWindowVisible(hwnd))
+            {
+                NativeMethods.SwitchToThisWindow(hwnd, true);
                 NativeMethods.ShowWindow(hwnd, NativeMethods.SW_SHOW);
+            }
 
             IntPtr foreground = NativeMethods.GetForegroundWindow();
             uint fgPid;
@@ -3710,6 +4577,8 @@ namespace lsle
                 case "DataGrip": return "DataGrip";
                 case "企业微信": return "企微";
                 case "WeChat": return "微信";
+                case "Weixin": return "微信";
+                case "WXWork": return "企微";
                 case "Microsoft Teams": return "Teams";
                 case "Mozilla Firefox": return "Firefox";
                 default: return name;
