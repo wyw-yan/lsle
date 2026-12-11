@@ -15,6 +15,9 @@ $refs = @(
   'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.Runtime.WindowsRuntime.dll',
   'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.Runtime.InteropServices.WindowsRuntime.dll',
   'C:\Windows\System32\WinMetadata\Windows.Foundation.winmd',
+  'C:\Windows\System32\WinMetadata\Windows.ApplicationModel.winmd',
+  'C:\Windows\System32\WinMetadata\Windows.System.winmd',
+  'C:\Windows\System32\WinMetadata\Windows.UI.winmd',
   'C:\Windows\System32\WinMetadata\Windows.Devices.winmd',
   'C:\Windows\System32\WinMetadata\Windows.Media.winmd',
   'C:\Windows\System32\WinMetadata\Windows.Storage.winmd'

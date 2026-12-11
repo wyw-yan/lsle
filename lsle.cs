@@ -177,6 +177,18 @@ namespace lsle
         [DllImport("user32.dll")]
         public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern uint RegisterWindowMessage(string lpString);
+
+        [DllImport("user32.dll")]
+        public static extern bool RegisterShellHookWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool DeregisterShellHookWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool FlashWindowEx(ref FLASHWINFO pfwi);
+
         [DllImport("user32.dll")]
         public static extern bool SetCursorPos(int x, int y);
 
@@ -260,6 +272,16 @@ namespace lsle
             public int Top;
             public int Right;
             public int Bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct FLASHWINFO
+        {
+            public uint cbSize;
+            public IntPtr hwnd;
+            public uint dwFlags;
+            public uint uCount;
+            public uint dwTimeout;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -379,6 +401,8 @@ namespace lsle
 
         public const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
         public const uint MOUSEEVENTF_LEFTUP = 0x0004;
+        public const uint FLASHW_STOP = 0;
+        public const int HSHELL_FLASH = 0x8006;
 
         public const uint WM_GETICON = 0x007F;
         public const int ICON_SMALL = 0;
@@ -630,6 +654,14 @@ namespace lsle
         public static bool IsMessengerName(string procName)
         {
             return !string.IsNullOrEmpty(procName) && MessengerProcesses.ContainsKey(procName);
+        }
+
+        public static string MessengerLabel(string procName)
+        {
+            string display;
+            if (string.IsNullOrEmpty(procName)) return null;
+            if (!MessengerProcesses.TryGetValue(procName, out display)) return null;
+            return display;
         }
 
         private static Dictionary<uint, MessengerProc> FindMessengers(int ownPid)
@@ -1482,6 +1514,37 @@ namespace lsle
             new Dictionary<string, string>(StringComparer.Ordinal);
         private readonly Dictionary<string, DateTime> _btToastAt =
             new Dictionary<string, DateTime>(StringComparer.Ordinal);
+        private HwndSource _msgHook;
+        private uint _shellHookMsg;
+        private DispatcherTimer _msgTimer;
+        private StackPanel _msgHost;
+        private bool _msgHold;
+        private string _msgLatest;
+        private string _msgShownName;
+        private bool _msgLeaving;
+        private bool _msgMotion;
+        private int _msgExitGen;
+        private readonly Dictionary<string, MsgAlert> _msgAlerts =
+            new Dictionary<string, MsgAlert>(StringComparer.Ordinal);
+        private readonly Dictionary<string, DateTime> _msgBurst =
+            new Dictionary<string, DateTime>(StringComparer.Ordinal);
+        private DispatcherTimer _qqTimer;
+        private bool _qqToastBusy;
+        private bool _qqAccessAsked;
+        private bool _qqAccessOk;
+        private bool _qqToastReady;
+        private readonly HashSet<string> _qqToastSeen = new HashSet<string>();
+
+        private sealed class MsgAlert
+        {
+            public string Name;
+            public string ProcessName;
+            public uint Pid;
+            public IntPtr Hwnd;
+            public string ExePath;
+            public DateTime UntilUtc;
+            public ImageSource Icon;
+        }
 
         public IslandWindow(bool startExpanded, bool menuTest)
         {
@@ -1532,6 +1595,7 @@ namespace lsle
             _mediaTimer.Start();
             PollNowPlaying();
             StartBluetoothWatch();
+            StartMessageWatch();
 
             _collapseTimer = new DispatcherTimer(DispatcherPriority.Background);
             _collapseTimer.Interval = TimeSpan.FromMilliseconds(_collapseDelayMs);
@@ -2242,6 +2306,7 @@ namespace lsle
                 UpdateTransport();
                 ApplyCollapsedWidth();
                 if (_btActive) PresentBluetoothToast();
+                if (_msgHold) PresentMessageChrome(false);
                 return;
             }
 
@@ -2295,6 +2360,7 @@ namespace lsle
             ApplyCollapsedWidth();
             if (!_mediaHasCover) MaybeLookupCover(title);
             if (_btActive) PresentBluetoothToast();
+            if (_msgHold) PresentMessageChrome(false);
         }
 
         private void MaybeLookupCover(string title)
@@ -2460,10 +2526,21 @@ namespace lsle
 
         private void ApplyCollapsedWidth()
         {
+            ApplyCollapsedWidth(true);
+        }
+
+        private void ApplyCollapsedWidth(bool animate)
+        {
             if (_expanded || _island == null) return;
             double target = CollapsedTargetWidth();
             if (Math.Abs(target - _collapsedWidth) < 1) return;
             _collapsedWidth = target;
+            if (!animate)
+            {
+                _island.BeginAnimation(FrameworkElement.WidthProperty, null);
+                _island.Width = target;
+                return;
+            }
             AnimateSize(target, CollapsedH, 19, 180);
         }
 
@@ -2472,10 +2549,18 @@ namespace lsle
             if (_btActive && _btLabel != null)
             {
                 _btLabel.Measure(new Size(double.PositiveInfinity, CollapsedH));
-                double btNeed = 15 + 16 + 8 + _btLabel.DesiredSize.Width + 15;
+                double btNeed = 15 + 16 + 8 + _btLabel.DesiredSize.Width + MessageChipWidth() + 15;
                 if (btNeed < CollapsedW) return CollapsedW;
                 if (btNeed > 440) return 440;
                 return Math.Ceiling(btNeed);
+            }
+            if (_msgHold && _brandText != null && string.IsNullOrEmpty(_mediaTitle))
+            {
+                _brandText.Measure(new Size(double.PositiveInfinity, CollapsedH));
+                double msgNeed = 15 + 16 + 8 + _brandText.DesiredSize.Width + 8 + MessageChipWidth() + 15;
+                if (msgNeed < CollapsedW) return CollapsedW;
+                if (msgNeed > 440) return 440;
+                return Math.Ceiling(msgNeed);
             }
             if (_brandText == null || string.IsNullOrEmpty(_mediaTitle)) return CollapsedW;
             _brandText.Measure(new Size(double.PositiveInfinity, CollapsedH));
@@ -2486,7 +2571,7 @@ namespace lsle
                 extra = _transport.DesiredSize.Width + 8;
             }
             double icon = _mediaHasCover ? 22 : 16;
-            double need = 15 + icon + 8 + _brandText.DesiredSize.Width + 8 + extra + 15;
+            double need = 15 + icon + 8 + _brandText.DesiredSize.Width + 8 + extra + MessageChipWidth() + 15;
             if (need < CollapsedW) return CollapsedW;
             if (need > 440) return 440;
             return Math.Ceiling(need);
@@ -2763,7 +2848,7 @@ namespace lsle
             if (_transport != null) _transport.Visibility = state;
             if (_transportExpanded != null) _transportExpanded.Visibility = state;
             if (_countText != null)
-                _countText.Visibility = on || _btRolling ? Visibility.Collapsed : Visibility.Visible;
+                _countText.Visibility = on || _btRolling || _msgHold ? Visibility.Collapsed : Visibility.Visible;
             if (_caption != null)
                 _caption.Visibility = on ? Visibility.Collapsed : Visibility.Visible;
             if (_expanded) FitExpandedWidth();
@@ -3054,6 +3139,8 @@ namespace lsle
             AddQuietZone(MediaQuiet, OpenCloudMusic, _coverHost, _brandText);
             AddQuietZone(MediaQuiet, null, _transport);
             AddQuietZone(MediaQuiet, null, _transportExpanded);
+            AddQuietZone(MessageNameQuiet, OpenLatestMessage, _brandText);
+            AddQuietZone(MessageQuiet, null, _msgHost);
         }
 
         private bool MediaQuiet()
@@ -3487,7 +3574,7 @@ namespace lsle
             if (_countText != null)
             {
                 bool mediaOn = _transport != null && _transport.Visibility == Visibility.Visible;
-                _countText.Visibility = mediaOn ? Visibility.Collapsed : Visibility.Visible;
+                _countText.Visibility = mediaOn || _msgHold ? Visibility.Collapsed : Visibility.Visible;
                 if (!mediaOn)
                 {
                     int count = _apps == null ? 0 : _apps.Count;
@@ -3495,6 +3582,842 @@ namespace lsle
                 }
             }
             ApplyCollapsedWidth();
+            if (_msgHold) PresentMessageChrome(false);
+        }
+
+        private bool MessageQuiet()
+        {
+            return _msgHold && _msgHost != null;
+        }
+
+        private bool MessageNameQuiet()
+        {
+            return _msgHold && !_btActive && string.IsNullOrEmpty(_mediaTitle);
+        }
+
+        private double MessageChipWidth()
+        {
+            if (!_msgHold || _msgAlerts.Count == 0) return 0;
+            return _msgAlerts.Count * 24;
+        }
+
+        private void StartMessageWatch()
+        {
+            try
+            {
+                HwndSourceParameters parameters = new HwndSourceParameters("lsle-msg");
+                parameters.WindowStyle = unchecked((int)0x80000000);
+                parameters.ExtendedWindowStyle = 0x00000080 | 0x08000000;
+                parameters.Width = 0;
+                parameters.Height = 0;
+                parameters.PositionX = 0;
+                parameters.PositionY = 0;
+                _msgHook = new HwndSource(parameters);
+                _msgHook.AddHook(OnMessageHook);
+                _shellHookMsg = NativeMethods.RegisterWindowMessage("SHELLHOOK");
+                if (_shellHookMsg == 0 || !NativeMethods.RegisterShellHookWindow(_msgHook.Handle))
+                    Log.Write("message watch failed");
+                else
+                    Log.Write("message watch");
+                _msgTimer = new DispatcherTimer();
+                _msgTimer.Interval = TimeSpan.FromMilliseconds(250);
+                _msgTimer.Tick += OnMessageTick;
+                Closed += delegate { StopMessageWatch(); };
+                StartQqToastWatch();
+            }
+            catch (Exception ex)
+            {
+                Log.Write("message watch: " + ex.Message);
+            }
+        }
+
+        private void StopMessageWatch()
+        {
+            if (_msgTimer != null) _msgTimer.Stop();
+            if (_qqTimer != null) _qqTimer.Stop();
+            if (_msgHook != null)
+            {
+                try { NativeMethods.DeregisterShellHookWindow(_msgHook.Handle); }
+                catch { }
+                _msgHook.RemoveHook(OnMessageHook);
+                _msgHook.Dispose();
+                _msgHook = null;
+            }
+        }
+
+        private IntPtr OnMessageHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            if (_shellHookMsg != 0 && msg == (int)_shellHookMsg && wParam.ToInt32() == NativeMethods.HSHELL_FLASH)
+                NoteMessageFlash(lParam);
+            return IntPtr.Zero;
+        }
+
+        private void NoteMessageFlash(IntPtr hwnd)
+        {
+            try
+            {
+                if (hwnd == IntPtr.Zero || !NativeMethods.IsWindow(hwnd)) return;
+                uint pid;
+                NativeMethods.GetWindowThreadProcessId(hwnd, out pid);
+                if (pid == 0) return;
+                string label = WindowScanner.MessengerLabel(ProcessNameOf(pid));
+                if (string.IsNullOrEmpty(label)) return;
+                RaiseMessage(label, pid, hwnd, ProcessPath(pid), ProcessNameOf(pid));
+            }
+            catch (Exception ex)
+            {
+                Log.Write("message flash: " + ex.Message);
+            }
+        }
+
+        private void RaiseMessage(string label, uint pid, IntPtr hwnd, string exe, string processName)
+        {
+            if (string.IsNullOrEmpty(label)) return;
+            DateTime now = DateTime.UtcNow;
+            DateTime last;
+            if (_msgBurst.TryGetValue(label, out last) && (now - last).TotalSeconds < 5)
+                return;
+            _msgBurst[label] = now;
+            if (MessengerIsOpen(label))
+            {
+                StopFlash(hwnd);
+                DismissMessage(label);
+                return;
+            }
+            MsgAlert alert;
+            if (!_msgAlerts.TryGetValue(label, out alert))
+            {
+                alert = new MsgAlert();
+                alert.Name = label;
+                _msgAlerts[label] = alert;
+            }
+            alert.ProcessName = processName;
+            alert.Pid = pid;
+            alert.Hwnd = hwnd;
+            alert.ExePath = exe;
+            alert.UntilUtc = now.AddMilliseconds(3500);
+            if (alert.Icon == null)
+                alert.Icon = _icons.Load(exe, label);
+            _msgLatest = label;
+            _msgHold = true;
+            Log.Write("message " + label);
+            PresentMessageChrome(true);
+            if (_msgTimer != null && !_msgTimer.IsEnabled) _msgTimer.Start();
+        }
+
+        private void StartQqToastWatch()
+        {
+            _qqTimer = new DispatcherTimer(DispatcherPriority.Background);
+            _qqTimer.Interval = TimeSpan.FromSeconds(2);
+            _qqTimer.Tick += delegate { PollQqToasts(); };
+            _qqTimer.Start();
+            PollQqToasts();
+        }
+
+        private void PollQqToasts()
+        {
+            if (_qqToastBusy) return;
+            _qqToastBusy = true;
+            try
+            {
+                Windows.UI.Notifications.Management.UserNotificationListener listener =
+                    Windows.UI.Notifications.Management.UserNotificationListener.Current;
+                if (!_qqAccessAsked)
+                {
+                    _qqAccessAsked = true;
+                    Windows.Foundation.IAsyncOperation<Windows.UI.Notifications.Management.UserNotificationListenerAccessStatus> access =
+                        listener.RequestAccessAsync();
+                    access.Completed = OnQqAccess;
+                    return;
+                }
+                if (!_qqAccessOk)
+                {
+                    _qqToastBusy = false;
+                    return;
+                }
+                Windows.Foundation.IAsyncOperation<System.Collections.Generic.IReadOnlyList<Windows.UI.Notifications.UserNotification>> op =
+                    listener.GetNotificationsAsync(Windows.UI.Notifications.NotificationKinds.Toast);
+                op.Completed = OnQqToasts;
+            }
+            catch (Exception ex)
+            {
+                _qqToastBusy = false;
+                if (_qqTimer != null) _qqTimer.Stop();
+                Log.Write("qq toast: " + ex.Message);
+            }
+        }
+
+        private void OnQqAccess(
+            Windows.Foundation.IAsyncOperation<Windows.UI.Notifications.Management.UserNotificationListenerAccessStatus> op,
+            AsyncStatus status)
+        {
+            Windows.UI.Notifications.Management.UserNotificationListenerAccessStatus access =
+                Windows.UI.Notifications.Management.UserNotificationListenerAccessStatus.Denied;
+            try
+            {
+                if (status == AsyncStatus.Completed)
+                    access = op.GetResults();
+            }
+            catch (Exception ex)
+            {
+                Log.Write("qq toast access: " + ex.Message);
+            }
+            bool allowed = access == Windows.UI.Notifications.Management.UserNotificationListenerAccessStatus.Allowed;
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                _qqToastBusy = false;
+                _qqAccessOk = allowed;
+                if (!allowed)
+                {
+                    if (_qqTimer != null) _qqTimer.Stop();
+                    Log.Write("qq toast denied");
+                    return;
+                }
+                Log.Write("qq toast allowed");
+                PollQqToasts();
+            }));
+        }
+
+        private void OnQqToasts(
+            Windows.Foundation.IAsyncOperation<System.Collections.Generic.IReadOnlyList<Windows.UI.Notifications.UserNotification>> op,
+            AsyncStatus status)
+        {
+            List<string> fresh = new List<string>();
+            try
+            {
+                if (status == AsyncStatus.Completed)
+                {
+                    System.Collections.Generic.IReadOnlyList<Windows.UI.Notifications.UserNotification> list = op.GetResults();
+                    if (list != null)
+                    {
+                        for (int i = 0; i < list.Count; i++)
+                        {
+                            Windows.UI.Notifications.UserNotification note = list[i];
+                            if (note == null || !IsQqNotification(note)) continue;
+                            string key = note.Id.ToString(CultureInfo.InvariantCulture);
+                            try
+                            {
+                                System.DateTimeOffset created = note.CreationTime;
+                                key = key + ":" + created.UtcTicks.ToString(CultureInfo.InvariantCulture);
+                            }
+                            catch { }
+                            if (_qqToastSeen.Contains(key)) continue;
+                            _qqToastSeen.Add(key);
+                            if (_qqToastReady) fresh.Add(key);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Write("qq toast read: " + ex.Message);
+            }
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                _qqToastBusy = false;
+                if (_qqToastSeen.Count > 400) _qqToastSeen.Clear();
+                if (!_qqToastReady)
+                {
+                    _qqToastReady = true;
+                    Log.Write("qq toast ready");
+                    return;
+                }
+                if (fresh.Count == 0) return;
+                uint pid;
+                string exe;
+                IntPtr hwnd;
+                ReadQqProcess(out pid, out exe, out hwnd);
+                RaiseMessage("QQ", pid, hwnd, exe, "QQ");
+            }));
+        }
+
+        private static bool IsQqNotification(Windows.UI.Notifications.UserNotification note)
+        {
+            Windows.ApplicationModel.AppInfo info = null;
+            try { info = note.AppInfo; }
+            catch { return false; }
+            if (info == null) return false;
+            string name = null;
+            string aumid = null;
+            try
+            {
+                if (info.DisplayInfo != null) name = info.DisplayInfo.DisplayName;
+            }
+            catch { }
+            try { aumid = info.AppUserModelId; }
+            catch { }
+            if (!string.IsNullOrEmpty(name) && string.Equals(name.Trim(), "QQ", StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (string.IsNullOrEmpty(aumid)) return false;
+            if (aumid.IndexOf("QQMusic", StringComparison.OrdinalIgnoreCase) >= 0) return false;
+            if (aumid.IndexOf("QQBrowser", StringComparison.OrdinalIgnoreCase) >= 0) return false;
+            if (aumid.IndexOf("QQPlayer", StringComparison.OrdinalIgnoreCase) >= 0) return false;
+            if (aumid.IndexOf("QQLive", StringComparison.OrdinalIgnoreCase) >= 0) return false;
+            if (string.Equals(aumid, "QQ", StringComparison.OrdinalIgnoreCase)) return true;
+            if (aumid.IndexOf("Tencent.QQ", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (aumid.IndexOf("QQNT", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (aumid.EndsWith(".QQ", StringComparison.OrdinalIgnoreCase)) return true;
+            if (aumid.EndsWith("!QQ", StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        private static void ReadQqProcess(out uint pid, out string exe, out IntPtr hwnd)
+        {
+            pid = 0;
+            exe = null;
+            hwnd = IntPtr.Zero;
+            string[] names = new string[] { "QQ", "QQEX" };
+            for (int n = 0; n < names.Length; n++)
+            {
+                Process[] list;
+                try { list = Process.GetProcessesByName(names[n]); }
+                catch { continue; }
+                for (int i = 0; i < list.Length; i++)
+                {
+                    try
+                    {
+                        if (pid == 0)
+                        {
+                            pid = (uint)list[i].Id;
+                            hwnd = list[i].MainWindowHandle;
+                            try
+                            {
+                                ProcessModule module = list[i].MainModule;
+                                if (module != null) exe = module.FileName;
+                            }
+                            catch { }
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        try { list[i].Dispose(); }
+                        catch { }
+                    }
+                }
+                if (pid != 0) return;
+            }
+        }
+
+        private void OnMessageTick(object sender, EventArgs e)
+        {
+            if (_msgAlerts.Count == 0)
+            {
+                if (_msgTimer != null) _msgTimer.Stop();
+                return;
+            }
+            List<string> gone = new List<string>();
+            DateTime now = DateTime.UtcNow;
+            foreach (KeyValuePair<string, MsgAlert> pair in _msgAlerts)
+            {
+                if (!_msgMotion && MessengerIsOpen(pair.Key))
+                {
+                    StopFlash(pair.Value.Hwnd);
+                    gone.Add(pair.Key);
+                }
+                else if (now >= pair.Value.UntilUtc)
+                {
+                    gone.Add(pair.Key);
+                }
+            }
+            if (gone.Count == 0) return;
+            for (int i = 0; i < gone.Count; i++)
+                _msgAlerts.Remove(gone[i]);
+            if (_msgAlerts.Count == 0) EndMessageChrome();
+            else PresentMessageChrome(false);
+        }
+
+        private void DismissMessage(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return;
+            _msgAlerts.Remove(name);
+            if (_msgAlerts.Count == 0) EndMessageChrome();
+            else PresentMessageChrome(false);
+        }
+
+        private void PresentMessageChrome(bool animateName)
+        {
+            if (_msgHost == null) return;
+            if (_msgAlerts.Count == 0)
+            {
+                EndMessageChrome();
+                return;
+            }
+            _msgExitGen++;
+            _msgLeaving = false;
+            _msgHold = true;
+            ResetMessageHost();
+            if (_brandText != null) _brandText.CacheMode = null;
+            _msgHost.Children.Clear();
+            _msgHost.Visibility = Visibility.Visible;
+            List<MsgAlert> list = new List<MsgAlert>(_msgAlerts.Values);
+            list.Sort(delegate(MsgAlert a, MsgAlert b) { return a.UntilUtc.CompareTo(b.UntilUtc); });
+            if (string.IsNullOrEmpty(_msgLatest) || !_msgAlerts.ContainsKey(_msgLatest))
+                _msgLatest = list[list.Count - 1].Name;
+            for (int i = 0; i < list.Count; i++)
+            {
+                MsgAlert alert = list[i];
+                Border chip = new Border();
+                chip.Width = 18;
+                chip.Height = 18;
+                chip.Margin = new Thickness(6, 0, 0, 0);
+                chip.Background = Brushes.Transparent;
+                chip.Cursor = Cursors.Hand;
+                chip.ToolTip = "打开" + alert.Name;
+                chip.Tag = alert.Name;
+                chip.VerticalAlignment = VerticalAlignment.Center;
+                Image image = new Image();
+                image.Width = 18;
+                image.Height = 18;
+                image.Stretch = Stretch.Uniform;
+                image.Source = alert.Icon;
+                image.IsHitTestVisible = false;
+                chip.Child = image;
+                chip.MouseLeftButtonUp += OnMessageChipClick;
+                _msgHost.Children.Add(chip);
+            }
+            if (_countText != null && string.IsNullOrEmpty(_mediaTitle))
+                _countText.Visibility = Visibility.Collapsed;
+            bool slideName = false;
+            if (!_btActive && string.IsNullOrEmpty(_mediaTitle))
+                slideName = ShowMessageName(_msgLatest, animateName);
+            bool slideIcon = animateName && _msgHost.Children.Count > 0;
+            if (slideIcon)
+            {
+                _msgHost.Opacity = 0;
+                ScaleTransform hostScale = _msgHost.RenderTransform as ScaleTransform;
+                if (hostScale != null)
+                {
+                    hostScale.ScaleX = 0.86;
+                    hostScale.ScaleY = 0.86;
+                }
+            }
+            ApplyCollapsedWidth(false);
+            if (slideName || slideIcon)
+                QueueMessageEnter(slideName, slideIcon);
+        }
+
+        private bool ShowMessageName(string name, bool animate)
+        {
+            if (_brandText == null || string.IsNullOrEmpty(name)) return false;
+            bool changed = _msgShownName != name || _brandText.Text != name;
+            _msgShownName = name;
+            _brandText.CacheMode = null;
+            _brandText.Text = name;
+            _brandText.ToolTip = "打开" + name;
+            if (!animate || !changed || _brandShift == null) return false;
+            Handoff(_brandShift, TranslateTransform.YProperty);
+            Handoff(_brandText, UIElement.OpacityProperty);
+            _brandShift.Y = -16;
+            _brandText.Opacity = 0;
+            return true;
+        }
+
+        private void QueueMessageEnter(bool slideName, bool slideIcon)
+        {
+            int gen = _msgExitGen;
+            _msgMotion = true;
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(delegate
+            {
+                if (gen != _msgExitGen || _msgLeaving)
+                {
+                    if (gen == _msgExitGen) _msgMotion = false;
+                    return;
+                }
+                if (slideName) SlideBrand(-16, 0, 0, 1, gen, false);
+                if (slideIcon) SlideMessageIcon(gen);
+            }));
+        }
+
+        private void SlideBrand(double fromY, double toY, double fromOpacity, double toOpacity, int gen, bool releaseCache)
+        {
+            if (_brandText == null || _brandShift == null) return;
+            _brandShift.Y = fromY;
+            _brandText.Opacity = fromOpacity;
+            Duration dur = new Duration(TimeSpan.FromMilliseconds(460));
+            CubicEase ease = new CubicEase();
+            ease.EasingMode = EasingMode.EaseInOut;
+            ease.Freeze();
+            DoubleAnimation y = new DoubleAnimation(fromY, toY, dur);
+            y.EasingFunction = ease;
+            DoubleAnimation op = new DoubleAnimation(fromOpacity, toOpacity, dur);
+            op.EasingFunction = ease;
+            op.Completed += delegate(object sender, EventArgs e)
+            {
+                Clock clock = sender as Clock;
+                if (clock != null && clock.CurrentState != ClockState.Filling) return;
+                if (gen != _msgExitGen) return;
+                if (!releaseCache)
+                {
+                    _msgMotion = false;
+                    return;
+                }
+                DispatcherTimer timer = new DispatcherTimer();
+                timer.Interval = TimeSpan.FromMilliseconds(140);
+                timer.Tick += delegate
+                {
+                    timer.Stop();
+                    if (gen != _msgExitGen || _brandText == null) return;
+                    Handoff(_brandShift, TranslateTransform.YProperty);
+                    Handoff(_brandText, UIElement.OpacityProperty);
+                    _brandText.CacheMode = null;
+                    _msgMotion = false;
+                };
+                timer.Start();
+            };
+            _brandShift.BeginAnimation(TranslateTransform.YProperty, y);
+            _brandText.BeginAnimation(UIElement.OpacityProperty, op);
+        }
+
+        private void SlideMessageIcon(int gen)
+        {
+            if (_msgHost == null || _msgHost.Children.Count == 0) return;
+            Duration dur = new Duration(TimeSpan.FromMilliseconds(460));
+            CubicEase ease = new CubicEase();
+            ease.EasingMode = EasingMode.EaseInOut;
+            ease.Freeze();
+            DoubleAnimation fade = new DoubleAnimation(0, 1, dur);
+            fade.EasingFunction = ease;
+            fade.Completed += delegate(object sender, EventArgs e)
+            {
+                Clock clock = sender as Clock;
+                if (clock != null && clock.CurrentState != ClockState.Filling) return;
+                if (gen != _msgExitGen) return;
+                _msgMotion = false;
+            };
+            _msgHost.BeginAnimation(UIElement.OpacityProperty, fade);
+            ScaleTransform scale = _msgHost.RenderTransform as ScaleTransform;
+            if (scale == null) return;
+            DoubleAnimation sx = new DoubleAnimation(0.86, 1, dur);
+            sx.EasingFunction = ease;
+            DoubleAnimation sy = new DoubleAnimation(0.86, 1, dur);
+            sy.EasingFunction = ease;
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, sx);
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, sy);
+        }
+
+        private void EndMessageChrome()
+        {
+            if (_msgLeaving) return;
+            if (_msgTimer != null) _msgTimer.Stop();
+            bool slideName = !_btActive && string.IsNullOrEmpty(_mediaTitle) &&
+                _brandText != null && _brandShift != null && _msgShownName != null;
+            bool slideIcon = _msgHost != null && _msgHost.Visibility == Visibility.Visible &&
+                _msgHost.Children.Count > 0;
+            if (!slideName && !slideIcon)
+            {
+                FinishMessageChrome();
+                return;
+            }
+            _msgLeaving = true;
+            _msgMotion = true;
+            int gen = ++_msgExitGen;
+            Duration dur = new Duration(TimeSpan.FromMilliseconds(460));
+            CubicEase ease = new CubicEase();
+            ease.EasingMode = EasingMode.EaseInOut;
+            ease.Freeze();
+            bool hooked = false;
+            if (slideName)
+            {
+                Handoff(_brandShift, TranslateTransform.YProperty);
+                Handoff(_brandText, UIElement.OpacityProperty);
+                _brandText.CacheMode = null;
+                double fromY = _brandShift.Y;
+                DoubleAnimation y = new DoubleAnimation(fromY, fromY - 16, dur);
+                y.EasingFunction = ease;
+                DoubleAnimation op = new DoubleAnimation(_brandText.Opacity, 0, dur);
+                op.EasingFunction = ease;
+                op.Completed += delegate(object sender, EventArgs e)
+                {
+                    Clock clock = sender as Clock;
+                    if (clock != null && clock.CurrentState != ClockState.Filling) return;
+                    if (gen != _msgExitGen) return;
+                    FinishMessageChrome();
+                };
+                hooked = true;
+                _brandShift.BeginAnimation(TranslateTransform.YProperty, y);
+                _brandText.BeginAnimation(UIElement.OpacityProperty, op);
+            }
+            if (slideIcon)
+            {
+                _msgHost.IsHitTestVisible = false;
+                Handoff(_msgHost, UIElement.OpacityProperty);
+                ScaleTransform scale = _msgHost.RenderTransform as ScaleTransform;
+                if (scale != null)
+                {
+                    Handoff(scale, ScaleTransform.ScaleXProperty);
+                    Handoff(scale, ScaleTransform.ScaleYProperty);
+                }
+                CacheMotion(_msgHost);
+                DoubleAnimation fade = new DoubleAnimation(_msgHost.Opacity, 0, dur);
+                fade.EasingFunction = ease;
+                if (!hooked)
+                {
+                    fade.Completed += delegate(object sender, EventArgs e)
+                    {
+                        Clock clock = sender as Clock;
+                        if (clock != null && clock.CurrentState != ClockState.Filling) return;
+                        if (gen != _msgExitGen) return;
+                        FinishMessageChrome();
+                    };
+                }
+                _msgHost.BeginAnimation(UIElement.OpacityProperty, fade);
+                if (scale != null)
+                {
+                    DoubleAnimation sx = new DoubleAnimation(scale.ScaleX, 0.86, dur);
+                    sx.EasingFunction = ease;
+                    DoubleAnimation sy = new DoubleAnimation(scale.ScaleY, 0.86, dur);
+                    sy.EasingFunction = ease;
+                    scale.BeginAnimation(ScaleTransform.ScaleXProperty, sx);
+                    scale.BeginAnimation(ScaleTransform.ScaleYProperty, sy);
+                }
+            }
+        }
+
+        private static void Handoff(DependencyObject target, DependencyProperty property)
+        {
+            IAnimatable anim = target as IAnimatable;
+            if (anim == null) return;
+            object value = target.GetValue(property);
+            anim.BeginAnimation(property, null);
+            target.SetValue(property, value);
+        }
+
+        private static void CacheMotion(UIElement element)
+        {
+            if (element == null || element.CacheMode != null) return;
+            double scale = 1;
+            try
+            {
+                DpiScale dpi = VisualTreeHelper.GetDpi(element);
+                if (dpi.PixelsPerDip > 0) scale = dpi.PixelsPerDip;
+            }
+            catch { }
+            BitmapCache cache = new BitmapCache(scale);
+            cache.EnableClearType = false;
+            element.CacheMode = cache;
+        }
+
+        private void ResetMessageHost()
+        {
+            if (_msgHost == null) return;
+            _msgHost.BeginAnimation(UIElement.OpacityProperty, null);
+            _msgHost.Opacity = 1;
+            _msgHost.IsHitTestVisible = true;
+            _msgHost.CacheMode = null;
+            ScaleTransform scale = _msgHost.RenderTransform as ScaleTransform;
+            if (scale == null) return;
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            scale.ScaleX = 1;
+            scale.ScaleY = 1;
+        }
+
+        private void FinishMessageChrome()
+        {
+            _msgLeaving = false;
+            _msgMotion = false;
+            _msgHold = false;
+            _msgLatest = null;
+            _msgShownName = null;
+            if (_msgTimer != null) _msgTimer.Stop();
+            if (_brandText != null) _brandText.CacheMode = null;
+            if (_msgHost != null)
+            {
+                _msgHost.Visibility = Visibility.Collapsed;
+                _msgHost.Children.Clear();
+                ResetMessageHost();
+            }
+            if (_btActive)
+            {
+                ApplyCollapsedWidth(false);
+                return;
+            }
+            if (!string.IsNullOrEmpty(_mediaTitle))
+            {
+                if (_brandText != null)
+                {
+                    _brandText.BeginAnimation(UIElement.OpacityProperty, null);
+                    _brandText.Opacity = 1;
+                    _brandText.Text = _mediaTitle;
+                    _brandText.ToolTip = _mediaTitle;
+                }
+                if (_brandShift != null)
+                {
+                    _brandShift.BeginAnimation(TranslateTransform.YProperty, null);
+                    _brandShift.Y = 0;
+                }
+            }
+            else if (_brandText != null)
+            {
+                Handoff(_brandText, UIElement.OpacityProperty);
+                if (_brandShift != null)
+                    Handoff(_brandShift, TranslateTransform.YProperty);
+                _brandText.Text = "lsle岛";
+                _brandText.ToolTip = null;
+                _brandText.Opacity = 0;
+                if (_brandShift != null) _brandShift.Y = 16;
+            }
+            UpdateTransport();
+            ApplyCollapsedWidth(false);
+            if (_btActive || !string.IsNullOrEmpty(_mediaTitle) || _brandText == null || _brandShift == null)
+                return;
+            int settleGen = _msgExitGen;
+            _msgMotion = true;
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(delegate
+            {
+                if (settleGen != _msgExitGen || _msgLeaving)
+                {
+                    if (settleGen == _msgExitGen) _msgMotion = false;
+                    return;
+                }
+                SlideBrand(16, 0, 0, 1, settleGen, true);
+            }));
+        }
+
+        private void OnMessageChipClick(object sender, MouseButtonEventArgs e)
+        {
+            e.Handled = true;
+            FrameworkElement chip = sender as FrameworkElement;
+            OpenMessageAlert(chip == null ? null : chip.Tag as string);
+        }
+
+        private void OpenLatestMessage()
+        {
+            OpenMessageAlert(_msgLatest);
+        }
+
+        private void OpenMessageAlert(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return;
+            MsgAlert alert;
+            if (!_msgAlerts.TryGetValue(name, out alert)) return;
+            AppItem app = FindMessengerApp(alert);
+            if (app != null) ActivateApp(app);
+            else OpenMessengerProcess(alert);
+            StopFlash(alert.Hwnd);
+            DismissMessage(name);
+        }
+
+        private AppItem FindMessengerApp(MsgAlert alert)
+        {
+            if (_apps == null || alert == null) return null;
+            AppItem fallback = null;
+            for (int i = 0; i < _apps.Count; i++)
+            {
+                AppItem app = _apps[i];
+                if (!AppMatchesMessenger(app, alert.Name)) continue;
+                if (fallback == null) fallback = app;
+                for (int w = 0; w < app.Windows.Count; w++)
+                {
+                    uint pid;
+                    NativeMethods.GetWindowThreadProcessId(app.Windows[w].Hwnd, out pid);
+                    if (pid == alert.Pid) return app;
+                }
+            }
+            return fallback;
+        }
+
+        private static bool AppMatchesMessenger(AppItem app, string label)
+        {
+            if (app == null || string.IsNullOrEmpty(label)) return false;
+            string fromExe = WindowScanner.MessengerLabel(Path.GetFileNameWithoutExtension(app.ExePath ?? ""));
+            if (string.Equals(fromExe, label, StringComparison.Ordinal)) return true;
+            return string.Equals(app.Name, label, StringComparison.Ordinal);
+        }
+
+        private void OpenMessengerProcess(MsgAlert alert)
+        {
+            if (alert.Hwnd != IntPtr.Zero && InTray(alert.Hwnd) && ActivateTrayIcon(alert.Hwnd))
+                return;
+            IntPtr main = LargestMessengerWindow(alert.Name);
+            if (main == IntPtr.Zero) return;
+            if (InTray(main) && ActivateTrayIcon(main)) return;
+            if (IsBigMessengerWindow(main)) ForceForeground(main);
+        }
+
+        private bool MessengerIsOpen(string label)
+        {
+            return LargestMessengerWindow(label) != IntPtr.Zero;
+        }
+
+        private IntPtr LargestMessengerWindow(string label)
+        {
+            MessengerScan scan = new MessengerScan();
+            scan.Label = label;
+            NativeMethods.EnumWindowsProc proc = delegate(IntPtr hwnd, IntPtr lParam)
+            {
+                ConsiderMessengerWindow(hwnd, scan);
+                return true;
+            };
+            NativeMethods.EnumWindows(proc, IntPtr.Zero);
+            return scan.Best;
+        }
+
+        private static void ConsiderMessengerWindow(IntPtr hwnd, MessengerScan scan)
+        {
+            if (!NativeMethods.IsWindowVisible(hwnd) || NativeMethods.IsIconic(hwnd)) return;
+            NativeMethods.RECT rect;
+            if (!NativeMethods.GetWindowRect(hwnd, out rect)) return;
+            if (rect.Left <= -2000) return;
+            int width = rect.Right - rect.Left;
+            int height = rect.Bottom - rect.Top;
+            if (width < 400 || height < 300) return;
+            uint pid;
+            NativeMethods.GetWindowThreadProcessId(hwnd, out pid);
+            string label = WindowScanner.MessengerLabel(ProcessNameOf(pid));
+            if (!string.Equals(label, scan.Label, StringComparison.Ordinal)) return;
+            int area = width * height;
+            if (area > scan.BestArea)
+            {
+                scan.BestArea = area;
+                scan.Best = hwnd;
+            }
+        }
+
+        private static bool IsBigMessengerWindow(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero || !NativeMethods.IsWindowVisible(hwnd) || NativeMethods.IsIconic(hwnd))
+                return false;
+            NativeMethods.RECT rect;
+            if (!NativeMethods.GetWindowRect(hwnd, out rect)) return false;
+            if (rect.Left <= -2000) return false;
+            return rect.Right - rect.Left >= 400 && rect.Bottom - rect.Top >= 300;
+        }
+
+        private static string ProcessPath(uint pid)
+        {
+            try
+            {
+                using (Process process = Process.GetProcessById((int)pid))
+                {
+                    try
+                    {
+                        ProcessModule module = process.MainModule;
+                        if (module != null) return module.FileName;
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static void StopFlash(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero || !NativeMethods.IsWindow(hwnd)) return;
+            NativeMethods.FLASHWINFO info = new NativeMethods.FLASHWINFO();
+            info.cbSize = (uint)Marshal.SizeOf(typeof(NativeMethods.FLASHWINFO));
+            info.hwnd = hwnd;
+            info.dwFlags = NativeMethods.FLASHW_STOP;
+            NativeMethods.FlashWindowEx(ref info);
+        }
+
+        private sealed class MessengerScan
+        {
+            public string Label;
+            public IntPtr Best;
+            public int BestArea;
         }
 
         private Grid BuildCollapsed()
@@ -3625,6 +4548,16 @@ namespace lsle
             _transport.Visibility = Visibility.Collapsed;
             Grid.SetColumn(_transport, 3);
             g.Children.Add(_transport);
+
+            _msgHost = new StackPanel();
+            _msgHost.Orientation = Orientation.Horizontal;
+            _msgHost.VerticalAlignment = VerticalAlignment.Center;
+            _msgHost.HorizontalAlignment = HorizontalAlignment.Right;
+            _msgHost.RenderTransformOrigin = new Point(1, 0.5);
+            _msgHost.RenderTransform = new ScaleTransform(1, 1);
+            _msgHost.Visibility = Visibility.Collapsed;
+            Grid.SetColumn(_msgHost, 2);
+            g.Children.Add(_msgHost);
 
             return g;
         }
@@ -4129,7 +5062,7 @@ namespace lsle
                 List<AppItem> apps = WindowScanner.Scan(ownPid, _order);
                 _apps = apps;
 
-                if (!_btActive)
+                if (!_btActive && !_msgHold)
                     _countText.Text = apps.Count == 0 ? "就绪" : apps.Count + " 个应用";
                 _headerCount.Text = "· " + apps.Count + " 个应用";
 
